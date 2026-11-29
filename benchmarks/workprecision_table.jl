@@ -3,8 +3,12 @@ using Printf: @sprintf
 function usable_points(wp)
     return findall(eachindex(wp.times)) do i
         error = wp.errors.final[i]
-        return isfinite(error) && error > 0 && isfinite(wp.times[i]) && wp.times[i] > 0
+        return isfinite(error) && error >= 0 && isfinite(wp.times[i]) && wp.times[i] > 0
     end
+end
+
+function has_plottable_points(wp)
+    return any(i -> wp.errors.final[i] > 0, usable_points(wp))
 end
 
 function refinement_rate(steps, errors, error_floor)
@@ -190,6 +194,20 @@ function assert_work_table_markdown_fixture()
     lsoda = only(row for row in rows if startswith(row, "| lsoda |"))
     lsoda_columns = strip.(split(lsoda, '|'; keepempty = false))
     @assert lsoda_columns[5] == "—" "lsoda adaptive-step rate should be —, got $(lsoda_columns[5])"
+
+    exact_endpoint = (
+        name = "ExactEndpoint", prob, times = [1.0, 2.0], errors = (final = [0.01, 0.0],),
+        tags = (), dts = nothing, N = 2,
+        stats = [(nf = 11, nf2 = 0, naccept = 3), (nf = 21, nf2 = 2, naccept = 5)],
+    )
+    exact_row = last(split(chomp(work_table_markdown([exact_endpoint], 1.0e-9)), '\n'))
+    @assert exact_row == "| ExactEndpoint |  | 2/2 | — | — | 0 | 2 | 23 | 5 |" "unexpected exact-endpoint row: $exact_row"
+    @assert has_plottable_points(exact_endpoint)
+    zero_only = merge(
+        exact_endpoint, (times = [2.0], errors = (final = [0.0],), N = 1, stats = exact_endpoint.stats[2:2]),
+    )
+    @assert usable_points(zero_only) == [1]
+    @assert !has_plottable_points(zero_only)
 
     array_probs = [(tspan = (0.0, 2.0),), (tspan = (0.0, 8.0),)]
     dts = [0.5, 0.25, 0.125]
