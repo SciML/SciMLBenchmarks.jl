@@ -607,6 +607,17 @@ function wp_verdict(wp; estimate = wp.error_estimate, margin = 1.2)
     end
     return nothing
 end
+
+function assert_usable_point(wp, name, abstol, reltol)
+    run = only(w for w in wp.wps if w.name == name)
+    index = findfirst(
+        i -> run.abstols[i] == abstol && run.reltols[i] == reltol,
+        eachindex(run.abstols, run.reltols)
+    )
+    @assert index !== nothing "$name is missing the tolerance pair ($abstol, $reltol)"
+    errors = getproperty(run.errors, wp.error_estimate)
+    @assert isfinite(errors[index]) && isfinite(run.times[index]) "$name at ($abstol, $reltol) must have a finite $(wp.error_estimate) error and time"
+end
 ```
 
 ## Work-Precision Diagrams
@@ -630,6 +641,7 @@ setups = [Dict(:alg=>MethodOfSteps(BS3())),
 
 wp = WorkPrecisionSet(prob, abstols, reltols, setups;
     appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final)
+assert_usable_point(wp, "RK4", 1e-9, 1e-6)
 plot(wp)
 ```
 
@@ -644,6 +656,7 @@ We also examine the interpolation errors which are important for accurate delay 
 ```julia
 wp = WorkPrecisionSet(prob, abstols, reltols, setups;
     appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2)
+assert_usable_point(wp, "RK4", 1e-9, 1e-6)
 plot(wp)
 ```
 
@@ -656,6 +669,12 @@ wp_verdict(wp)
 Testing at more stringent tolerances:
 
 ```julia
+sol_vern7 = solve(
+    prob, MethodOfSteps(Vern7()); abstol = 1e-13, reltol = 1e-10, maxiters = Int(1e6)
+)
+@assert SciMLBase.successful_retcode(sol_vern7) && sol_vern7.t[end] == prob.tspan[2] &&
+    all(isfinite, sol_vern7.u[end]) "Vern7 at the tightest pair stopped at t = $(sol_vern7.t[end]) with $(sol_vern7.retcode)"
+
 abstols = 1.0 ./ 10.0 .^ (10:13)
 reltols = 1.0 ./ 10.0 .^ (7:10)
 
@@ -667,6 +686,7 @@ setups = [Dict(:alg=>MethodOfSteps(DP5())),
 
 wp = WorkPrecisionSet(prob, abstols, reltols, setups;
     appxsol = test_sol, maxiters = Int(1e6), error_estimate = :final)
+assert_usable_point(wp, "Vern7", 1e-13, 1e-10)
 plot(wp)
 ```
 
@@ -677,6 +697,7 @@ wp_verdict(wp)
 ```julia
 wp = WorkPrecisionSet(prob, abstols, reltols, setups;
     appxsol = test_sol, maxiters = Int(1e6), error_estimate = :L2)
+assert_usable_point(wp, "Vern7", 1e-13, 1e-10)
 plot(wp)
 ```
 
