@@ -10,7 +10,12 @@ else
     trap 'if [[ $? -ne 0 || -z "${BENCHMARK_ENV_FILE:-}" ]]; then rm -rf -- "${depot_dir}"; fi' EXIT
 fi
 # Pkg builds write inside package sources. Keep only the private and Julia system depots.
-export JULIA_DEPOT_PATH="${depot_dir}:"
+if [[ "${OSTYPE}" == msys* || "${OSTYPE}" == cygwin* ]]; then
+    depot_path="$(cygpath -am "${depot_dir}");"
+else
+    depot_path="${depot_dir}:"
+fi
+export JULIA_DEPOT_PATH="${depot_path}"
 export CONDA_JL_HOME="${CONDA_JL_HOME:-${HOME}/.julia/conda/SciMLBenchmarks/MultiLanguage}"
 export PYTHON=""
 export JULIA_PKG_PRECOMPILE_AUTO=0
