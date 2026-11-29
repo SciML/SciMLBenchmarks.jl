@@ -39,6 +39,51 @@ grep -Fq -- '--threads=auto --project=. benchmark.jl benchmarks/Example' \
 
 echo "build_benchmark.sh tests passed"
 
+mkdir -p "${FIXTURE}/benchmarks/MultiLanguage"
+cp "${SCRIPT_DIR}/../../benchmarks/MultiLanguage/setup.sh" "${FIXTURE}/benchmarks/MultiLanguage/"
+shared_depot="${FIXTURE}/shared-depot"
+mkdir -p "${shared_depot}/conda" "${shared_depot}/packages/Conda/pinned/deps"
+printf 'const ROOTENV = "%s"\n' "${FIXTURE}/other-benchmark" > "${FIXTURE}/expected-conda"
+cp "${FIXTURE}/expected-conda" "${shared_depot}/conda/deps.jl"
+cp "${FIXTURE}/expected-conda" "${shared_depot}/packages/Conda/pinned/deps/deps.jl"
+
+cat > "${FIXTURE}/bin/julia" <<'JULIA'
+#!/bin/bash
+set -euo pipefail
+depot="${JULIA_DEPOT_PATH%%:*}"
+package_deps="${depot}/packages/Conda/pinned/deps"
+expected="const ROOTENV = \"${CONDA_JL_HOME}\""
+case "$*" in
+    *'Pkg.build("Conda")'*)
+        mkdir -p "${package_deps}" "${depot}/conda"
+        printf '%s\n' "${expected}" > "${package_deps}/deps.jl"
+        cp "${package_deps}/deps.jl" "${depot}/conda/deps.jl"
+        ;;
+    *'benchmark.jl'*)
+        grep -Fxq "${expected}" "${package_deps}/deps.jl"
+        grep -Fxq "${expected}" "${depot}/conda/deps.jl"
+        [[ "${JULIA_DEPOT_PATH}" == "${depot}:" ]]
+        printf '%s\n' "${depot}" > "${CONDA_PROBE}"
+        ;;
+esac
+JULIA
+
+for prefix in multilanguage-one multilanguage-two; do
+    (
+        cd "${FIXTURE}"
+        PATH="${FIXTURE}/bin:${PATH}" JULIA_DEPOT_PATH="${shared_depot}:" \
+            CONDA_JL_HOME="${FIXTURE}/${prefix}" CONDA_PROBE="${FIXTURE}/${prefix}.depot" \
+            "${BUILD_SCRIPT}" benchmarks/MultiLanguage
+    )
+    cmp "${FIXTURE}/expected-conda" "${shared_depot}/conda/deps.jl"
+    cmp "${FIXTURE}/expected-conda" "${shared_depot}/packages/Conda/pinned/deps/deps.jl"
+    depot="$(cat "${FIXTURE}/${prefix}.depot")"
+    [[ "${depot}" != "${shared_depot}" && ! -e "${depot}" ]]
+done
+[[ "$(cat "${FIXTURE}/multilanguage-one.depot")" != "${depot}" ]]
+
+echo 'MultiLanguage builds use distinct depots and preserve both shared Conda configurations.'
+
 printf '[deps]\n' > "${FIXTURE}/benchmarks/Example/Project.toml"
 printf 'julia_version = "1.11.9"\n' > "${FIXTURE}/benchmarks/Example/Manifest.toml"
 cp "${FIXTURE}/benchmarks/Example/Project.toml" "${FIXTURE}/expected-project"
