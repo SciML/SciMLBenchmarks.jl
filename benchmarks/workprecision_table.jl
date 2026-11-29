@@ -7,6 +7,10 @@ function usable_points(wp)
     end
 end
 
+function has_plottable_points(wp)
+    return any(i -> wp.errors.final[i] > 0, usable_points(wp))
+end
+
 function refinement_rate(steps, errors, error_floor)
     for i in (length(steps) - 2):-1:1
         h = steps[i:(i + 2)]
@@ -198,6 +202,12 @@ function assert_work_table_markdown_fixture()
     )
     exact_row = last(split(chomp(work_table_markdown([exact_endpoint], 1.0e-9)), '\n'))
     @assert exact_row == "| ExactEndpoint |  | 2/2 | — | — | 0 | 2 | 23 | 5 |" "unexpected exact-endpoint row: $exact_row"
+    @assert has_plottable_points(exact_endpoint)
+    zero_only = merge(
+        exact_endpoint, (times = [2.0], errors = (final = [0.0],), N = 1, stats = exact_endpoint.stats[2:2]),
+    )
+    @assert usable_points(zero_only) == [1]
+    @assert !has_plottable_points(zero_only)
 
     array_probs = [(tspan = (0.0, 2.0),), (tspan = (0.0, 8.0),)]
     dts = [0.5, 0.25, 0.125]

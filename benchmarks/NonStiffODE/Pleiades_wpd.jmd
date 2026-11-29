@@ -306,7 +306,11 @@ plot(wp)
 ```
 
 ```julia; echo=false; results="hidden"; error=false
-for (w, order_tag) in zip(wp.wps[3:4], (:order_5, :order_7))
+for (setup, w, order) in zip(wp.setups[3:4], wp.wps[3:4], (5, 7))
+    alg = setup[:alg]
+    @assert alg.sweeper == SDCSweeper.FE "$(w.name) should use forward Euler"
+    @assert SciMLBase.alg_order(alg) == order "$(w.name) should have order $order"
+    order_tag = Symbol("order_$order")
     @assert :explicit in w.tags && :implicit ∉ w.tags "$(w.name) should be tagged explicit: $(w.tags)"
     @assert :adaptive in w.tags && order_tag in w.tags "$(w.name) should be tagged adaptive and $order_tag: $(w.tags)"
     @assert :split in w.tags "$(w.name) should retain the split-capability tag: $(w.tags)"
