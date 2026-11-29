@@ -443,12 +443,12 @@ for (choice, (problem, reference)) in enumerate(zip(probs, test_sol))
     @assert reference.t == [last(tspan)] && !reference.dense
     @assert maximum(abs, last(reference.u) - threebody_check_endpoint) <= THREE_BODY_ERROR_FLOOR
     index = only(findall(s -> s[:alg] isa Vern7 && get(s, :prob_choice, 1) == choice, high_order_wp.setups))
-    sol = solve(
+    tight_sol = solve(
         problem, Vern7(); abstol = last(abstols), reltol = last(reltols),
         save_everystep = false, dense = false, verbose = SciMLLogging.None(),
     )
-    @assert SciMLBase.successful_retcode(sol) && last(sol.t) == last(tspan)
-    expected_error = sum(abs, last(sol.u) - threebody_check_endpoint) / length(threebody_check_endpoint)
+    @assert SciMLBase.successful_retcode(tight_sol) && last(tight_sol.t) == last(tspan)
+    expected_error = sum(abs, last(tight_sol.u) - threebody_check_endpoint) / length(threebody_check_endpoint)
     @assert isapprox(last(high_order_wp.wps[index].errors.final), expected_error; atol = THREE_BODY_ERROR_FLOOR, rtol = 0)
 end
 ```
