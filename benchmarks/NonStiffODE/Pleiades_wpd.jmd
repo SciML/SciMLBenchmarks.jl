@@ -54,7 +54,7 @@ const PLEIADES_ODEINTERFACE_EXTRAPOLATION_TAGS = [:odeinterface, :extrapolation,
 const PLEIADES_SUNDIALS_RK_TAGS = [:sundials, :explicit_rk, :nonstiff]
 const PLEIADES_SUNDIALS_MULTISTEP_TAGS = [:sundials, :adams, :multistep, :nonstiff]
 const PLEIADES_LSODA_TAGS = [:lsoda, :multistep, :nonstiff]
-const PLEIADES_SDC_TAGS = [:ordinarydiffeq, :sdc, :nonstiff]
+const PLEIADES_SDC_TAGS = [:ordinarydiffeq, :sdc, :nonstiff, :explicit, :adaptive]
 
 function assert_work_table_identities(wps)
     @assert length(wps.wps) == length(wps.setups)
@@ -293,14 +293,23 @@ value, which already reaches the same order-7 cap, so both updates are order
 ```julia
 setups = [Dict(:alg=>Tsit5(), :tags=>PLEIADES_RK_TAGS)
           Dict(:alg=>Vern9(), :tags=>PLEIADES_RK_TAGS)
-          Dict(:alg=>SDC(sweeper = SDCSweeper.FE, num_nodes = 4, num_sweeps = 4), :tags=>PLEIADES_SDC_TAGS)
-          Dict(:alg=>SDC(sweeper = SDCSweeper.FE, num_nodes = 4, num_sweeps = 7), :tags=>PLEIADES_SDC_TAGS)]
+          Dict(:alg=>SDC(sweeper = SDCSweeper.FE, num_nodes = 4, num_sweeps = 4),
+              :auto_tags=>false, :tags=>[PLEIADES_SDC_TAGS..., :order_5])
+          Dict(:alg=>SDC(sweeper = SDCSweeper.FE, num_nodes = 4, num_sweeps = 7),
+              :auto_tags=>false, :tags=>[PLEIADES_SDC_TAGS..., :order_7])]
 solnames = ["Tsit5", "Vern9", "SDC-FE (4 nodes, 4 sweeps)", "SDC-FE (4 nodes, 7 sweeps)"]
 wp = WorkPrecisionSet(prob, abstols, reltols, setups; appxsol = test_sol, error_estimates = [:final], names = solnames,
     save_everystep = false, verbose = SciMLLogging.None(), numruns = 100)
 assert_work_table_identities(wp)
 print_work_table(wp, PLEIADES_ERROR_FLOOR)
 plot(wp)
+```
+
+```julia; echo=false; results="hidden"; error=false
+for (w, order_tag) in zip(wp.wps[3:4], (:order_5, :order_7))
+    @assert :explicit in w.tags && :implicit ∉ w.tags "$(w.name) should be tagged explicit: $(w.tags)"
+    @assert :adaptive in w.tags && order_tag in w.tags "$(w.name) should be tagged adaptive and $order_tag: $(w.tags)"
+end
 ```
 
 How many right-hand-side evaluations does each sweep count spend, and are any of
