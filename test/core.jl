@@ -18,7 +18,7 @@ end
         env_file = joinpath(dir, "exports.sh")
         env = Dict(
             "BENCHMARK_ENV_FILE" => env_file, "CONDA_JL_HOME" => prefix,
-            "PYTHON" => "existing", "LD_LIBRARY_PATH" => "existing",
+            "PYTHON" => "existing", "LD_LIBRARY_PATH" => "existing", "TMPDIR" => dir,
         )
         run(setenv(`bash -ec 'julia() { :; }; source "$1"' -- $setup`, env))
         inspect = raw"""source "$1" && printf '%s\n' "$CONDA_JL_HOME" "$PYTHON" "$R_HOME" "$LD_PRELOAD" "$LD_LIBRARY_PATH" """

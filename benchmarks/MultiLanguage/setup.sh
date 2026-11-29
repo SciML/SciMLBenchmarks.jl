@@ -2,6 +2,15 @@
 set -euo pipefail
 
 bench_dir="$(dirname "${BASH_SOURCE[0]}")"
+if [[ -n "${BENCHMARK_WORK_DIR:-}" ]]; then
+    depot_dir="${BENCHMARK_WORK_DIR}/julia-depot"
+    mkdir -p -- "${depot_dir}"
+else
+    depot_dir="$(mktemp -d)"
+    trap 'if [[ $? -ne 0 || -z "${BENCHMARK_ENV_FILE:-}" ]]; then rm -rf -- "${depot_dir}"; fi' EXIT
+fi
+# Pkg builds write inside package sources. Keep only the private and Julia system depots.
+export JULIA_DEPOT_PATH="${depot_dir}:"
 export CONDA_JL_HOME="${CONDA_JL_HOME:-${HOME}/.julia/conda/SciMLBenchmarks/MultiLanguage}"
 export PYTHON=""
 export JULIA_PKG_PRECOMPILE_AUTO=0
@@ -22,8 +31,8 @@ fi
 julia --project="${bench_dir}" -e 'using Pkg; Pkg.build(["PyCall", "RCall"])'
 
 if [[ -n "${BENCHMARK_ENV_FILE:-}" ]]; then
-    printf 'export CONDA_JL_HOME=%q\nexport PYTHON=%q\nexport R_HOME=%q\n' \
-        "${CONDA_JL_HOME}" "${PYTHON}" "${R_HOME}" >> "${BENCHMARK_ENV_FILE}"
+    printf 'export JULIA_DEPOT_PATH=%q\nexport CONDA_JL_HOME=%q\nexport PYTHON=%q\nexport R_HOME=%q\n' \
+        "${JULIA_DEPOT_PATH}" "${CONDA_JL_HOME}" "${PYTHON}" "${R_HOME}" >> "${BENCHMARK_ENV_FILE}"
     if [[ -n "${LD_PRELOAD:-}" ]]; then
         printf 'export LD_PRELOAD=%q\n' "${LD_PRELOAD}" >> "${BENCHMARK_ENV_FILE}"
     fi

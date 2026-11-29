@@ -15,8 +15,11 @@ rm -f Manifest.toml
 
 # Run per-benchmark setup script if one exists
 # Setup scripts can install system dependencies, configure registries, etc.
-BENCHMARK_ENV_FILE="$(mktemp)"
-export BENCHMARK_ENV_FILE
+benchmark_work_dir="$(mktemp -d)"
+trap 'rm -rf -- "${benchmark_work_dir}"' EXIT
+export BENCHMARK_WORK_DIR="${benchmark_work_dir}"
+export BENCHMARK_ENV_FILE="${benchmark_work_dir}/env.sh"
+: > "${BENCHMARK_ENV_FILE}"
 if [[ -x "${BENCH_DIR}/setup.sh" ]]; then
     echo "--- Running setup script for ${BENCH_DIR}"
     "${BENCH_DIR}/setup.sh"
