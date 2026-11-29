@@ -12,7 +12,6 @@ using Plots;
 gr()
 include(joinpath(@__DIR__, "..", "workprecision_table.jl"))
 
-const THREE_BODY_ERROR_FLOOR = 1.0e-14
 const THREE_BODY_RK_TAGS = [:ordinarydiffeq, :explicit_rk, :nonstiff]
 const THREE_BODY_DYNAMIC_RK_TAGS = [THREE_BODY_RK_TAGS..., :dynamic]
 const THREE_BODY_STATIC_RK_TAGS = [THREE_BODY_RK_TAGS..., :static]
@@ -76,10 +75,35 @@ prob = ODEProblem{true, SciMLBase.FullSpecialize}(
 probstatic = ODEProblem{false}(
     f, SA[0.994, 0.0, 0.0, parse(Float64, "-2.00158510637908252240537862224")], tspan)
 
-sol_endpoint = solve(prob, Vern7(), abstol = 1/10^14, reltol = 1/10^14, save_everystep = false, dense = false)
-sol2_endpoint = solve(probstatic, Vern7(), abstol = 1/10^14, reltol = 1/10^14, save_everystep = false, dense = false)
+function threebody_reference_solve(problem, alg, tol)
+    sol = solve(
+        problem, alg; abstol = tol, reltol = tol, save_everystep = false,
+        dense = false, verbose = SciMLLogging.None(),
+    )
+    @assert SciMLBase.successful_retcode(sol) && last(sol.t) == last(problem.tspan)
+    @assert all(isfinite, last(sol.u))
+    return last(sol.u)
+end
+
+# Promote the benchmark's binary inputs so the reference solves the same problem.
+threebody_endpoint, threebody_check_endpoint, threebody_reference_disagreement = setprecision(BigFloat, 256) do
+    precise_prob = remake(probstatic; u0 = BigFloat.(probstatic.u0), tspan = BigFloat.(tspan))
+    endpoint = Float64.(threebody_reference_solve(precise_prob, Vern9(), parse(BigFloat, "1e-24")))
+    check = threebody_reference_solve(
+        precise_prob, ExtrapolationMidpointDeuflhard(threading = false), parse(BigFloat, "1e-26"),
+    )
+    return endpoint, check, Float64(maximum(abs, BigFloat.(endpoint) - check))
+end
+@assert threebody_reference_disagreement <= 1.0e-15 "ThreeBody reference solvers did not agree"
+const THREE_BODY_ERROR_FLOOR = 10 * max(
+    threebody_reference_disagreement, eps(maximum(abs, threebody_endpoint)),
+)
+
 probs = [prob, probstatic]
-test_sol = [sol_endpoint, sol2_endpoint];
+test_sol = [
+    TestSolution([last(tspan)], [collect(threebody_endpoint)]),
+    TestSolution([last(tspan)], [threebody_endpoint]),
+];
 
 abstols = 1.0 ./ 10.0 .^ (3:13);
 reltols = 1.0 ./ 10.0 .^ (0:10);
@@ -94,9 +118,12 @@ attaches solver metadata tags to the results. The table accompanying each existi
 work-precision figure reports the best endpoint error, that point's timing,
 right-hand-side calls, accepted steps, and the computed refinement rate over mean
 accepted step sizes. The existing solvers are adaptive, so the fixed-step observed
-order is unavailable. Rate calculations exclude errors at or below `1e-14`, the
-tolerance used to construct each numerical endpoint reference; an em dash means the
-grid did not resolve a rate or a counter is unavailable.
+order is unavailable. Both state representations use the same endpoint from a
+256-bit Vern9 solve, cross-checked against midpoint extrapolation. Rate calculations
+exclude errors at or below ten times the larger of the maximum component difference
+between the stored reference and the cross-check, and the Float64 spacing at the
+largest endpoint component in magnitude. An em dash means the grid did not resolve a
+rate or a counter is unavailable.
 
 See that it's periodic in the chosen timespan:
 
@@ -190,6 +217,7 @@ setups = [Dict(:alg=>DP5(), :tags=>THREE_BODY_RK_TAGS)
           Dict(:alg=>Vern9(), :prob_choice => 2, :tags=>THREE_BODY_STATIC_RK_TAGS)];
 wp = WorkPrecisionSet(probs, abstols, reltols, setups; appxsol = test_sol, error_estimates = [:final],
     save_everystep = false, verbose = SciMLLogging.None(), numruns = 100)
+high_order_wp = wp
 print_work_table(wp, THREE_BODY_ERROR_FLOOR)
 plot(wp)
 ```
@@ -386,21 +414,42 @@ let
     for w in low_order_wp.wps, metric in propertynames(w.errors)
         metric === :final || @assert !any(isfinite, getproperty(w.errors, metric)) "low-order $(w.name) stores a finite $metric error"
     end
+    # Keep the Vern7 pair to check the effect of saving dense output.
+    sol_endpoint = solve(prob, Vern7(), abstol = 1/10^14, reltol = 1/10^14, save_everystep = false, dense = false)
+    sol2_endpoint = solve(probstatic, Vern7(), abstol = 1/10^14, reltol = 1/10^14, save_everystep = false, dense = false)
     @assert length(sol_endpoint.t) == 2
     @assert length(sol2_endpoint.t) == 2
     @assert !sol_endpoint.dense
     @assert !sol2_endpoint.dense
     dense_sol = solve(prob, Vern7(), abstol = 1/10^14, reltol = 1/10^14)
     dense_sol2 = solve(probstatic, Vern7(), abstol = 1/10^14, reltol = 1/10^14)
+    endpoint_wp = WorkPrecisionSet(probs, abstols, reltols, low_order_setups; appxsol = [sol_endpoint, sol2_endpoint],
+        error_estimates = [:final], save_everystep = false, verbose = SciMLLogging.None(), numruns = 1)
     dense_wp = WorkPrecisionSet(probs, abstols, reltols, low_order_setups; appxsol = [dense_sol, dense_sol2],
         error_estimates = [:final], save_everystep = false, verbose = SciMLLogging.None(), numruns = 1)
     assert_work_table_identities(dense_wp, THREE_BODY_ERROR_FLOOR)
-    for (w, d) in zip(low_order_wp.wps, dense_wp.wps)
-        @assert isequal(w.errors.final, d.errors.final) "low-order $(w.name) endpoint errors differ"
+    for (w, e, d) in zip(low_order_wp.wps, endpoint_wp.wps, dense_wp.wps)
+        @assert isequal(e.errors.final, d.errors.final) "low-order $(w.name) endpoint errors differ"
         for (a, b) in zip(w.stats, d.stats), field in fieldnames(typeof(a))
             @assert isequal(getfield(a, field), getfield(b, field)) "low-order $(w.name) $field differs"
         end
     end
+end
+```
+
+```julia; echo=false; results="hidden"; error=false
+@assert last(test_sol[1].u) == last(test_sol[2].u)
+for (choice, (problem, reference)) in enumerate(zip(probs, test_sol))
+    @assert reference.t == [last(tspan)] && !reference.dense
+    @assert maximum(abs, last(reference.u) - threebody_check_endpoint) <= THREE_BODY_ERROR_FLOOR
+    index = only(findall(s -> s[:alg] isa Vern7 && get(s, :prob_choice, 1) == choice, high_order_wp.setups))
+    tight_sol = solve(
+        problem, Vern7(); abstol = last(abstols), reltol = last(reltols),
+        save_everystep = false, dense = false, verbose = SciMLLogging.None(),
+    )
+    @assert SciMLBase.successful_retcode(tight_sol) && last(tight_sol.t) == last(tspan)
+    expected_error = sum(abs, last(tight_sol.u) - threebody_check_endpoint) / length(threebody_check_endpoint)
+    @assert isapprox(last(high_order_wp.wps[index].errors.final), expected_error; atol = THREE_BODY_ERROR_FLOOR, rtol = 0)
 end
 ```
 
