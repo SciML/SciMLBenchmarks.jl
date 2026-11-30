@@ -430,7 +430,7 @@ Finally, let's rank the algorithms by overall performance. Each of the three ter
 scaled to lie in ``[0, 1]`` before weighting, so the stated weights are the actual
 weights:
 
-  - **success**: the fraction of the test functions the method solved without error;
+  - **success**: the fraction of the test functions whose solve returned without throwing;
   - **speed**: per function, the time of the fastest successful method divided by this
     method's time (1 for the fastest method, 0 for a failure), averaged over functions;
   - **accuracy**: per function, ``\log_{10}(\text{error}) / \log_{10}(\epsilon)`` clamped
@@ -483,6 +483,7 @@ function rank_algorithms(all_results)
 end
 
 algorithm_rankings = rank_algorithms(all_results)
+nothing
 ```
 
 ## Conclusion
@@ -511,10 +512,11 @@ of the ranking depend on the machine, because speed carries a 30% weight):
 ```julia
 failures = [(r.name, f.func_name) for f in all_results for r in f.results if !r.success]
 if isempty(failures)
-    println("Every method found a root of all eight functions.")
+    println("All methods returned without throwing on all eight cases. ",
+        "See the accuracy table for residuals.")
 else
     for (alg, func) in failures
-        println("$alg failed on $func")
+        println("$alg threw on $func")
     end
 end
 ranked = [r.name for r in algorithm_rankings]
