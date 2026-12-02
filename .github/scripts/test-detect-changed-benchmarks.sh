@@ -109,6 +109,7 @@ fi
 
 echo "Push detection selected only changes since the event's before SHA."
 
+DETECTOR=(.github/scripts/detect-changed-benchmarks.sh)
 assert_detection() {
     local expected="$1"
     shift
@@ -122,11 +123,10 @@ assert_detection() {
         cd "${FIXTURE}"
         GITHUB_EVENT_NAME=push PUSH_BASE_SHA="${base_sha}" \
             GITHUB_OUTPUT="${output_file}" \
-            .github/scripts/detect-changed-benchmarks.sh "$@"
+            "${DETECTOR[@]}" "$@"
     )
     sed -n 's/^matrix=/matrix=/p' "${output_file}"
-    targets=$(sed -n 's/^matrix=//p' "${output_file}" \
-        | grep -o '"target":"[^"]*"' | cut -d'"' -f4 | sort || true)
+    targets=$(sed -n 's/^matrix=//p' "${output_file}" | jq -r '.[].target' | sort)
     if [[ "${targets}" != "${expected}" ]]; then
         printf 'Expected targets:\n%s\nGot:\n%s\n' "${expected}" "${targets}" >&2
         exit 1
@@ -134,6 +134,7 @@ assert_detection() {
 }
 
 printf '# First page\n' > "${FIXTURE}/benchmarks/Alpha/first.jmd"
+printf '# Page with a quote\n' > "${FIXTURE}/benchmarks/Alpha/quote\"page.jmd"
 printf '# Second page\n' > "${FIXTURE}/benchmarks/Alpha/second.jmd"
 printf '# Normal page\n' > "${FIXTURE}/benchmarks/Beta/page.jmd"
 printf '\n' >> "${FIXTURE}/benchmarks/Beta/Project.toml"
@@ -146,10 +147,10 @@ split = true
 runner = ["split-test"]
 timeout = 90
 TOML
-SPLIT_TARGETS=$'benchmarks/Alpha/first.jmd\nbenchmarks/Alpha/second.jmd'
+SPLIT_TARGETS=$'benchmarks/Alpha/first.jmd\nbenchmarks/Alpha/quote"page.jmd\nbenchmarks/Alpha/second.jmd'
 assert_detection "${SPLIT_TARGETS}"$'\nbenchmarks/Beta'
 if [[ $(grep -o '"runner":\["split-test"\],"timeout":90,"julia_version":"1.11"' \
-    "${TEST_ROOT}/case-github-output" | wc -l) -ne 2 ]]; then
+    "${TEST_ROOT}/case-github-output" | wc -l) -ne 3 ]]; then
     echo 'Split targets must inherit their folder runner, timeout, and Julia version.' >&2
     exit 1
 fi
@@ -163,6 +164,8 @@ assert_detection "${SPLIT_TARGETS}"$'\nbenchmarks/Beta'
 
 printf '\n' >> "${FIXTURE}/benchmarks/Alpha/first.jmd"
 assert_detection 'benchmarks/Alpha/first.jmd'
+printf '\n' >> "${FIXTURE}/benchmarks/Alpha/quote\"page.jmd"
+assert_detection 'benchmarks/Alpha/quote"page.jmd'
 
 assert_detection "${SPLIT_TARGETS}" benchmarks/Alpha
 assert_detection 'benchmarks/Alpha/first.jmd' benchmarks/Alpha/first.jmd
@@ -195,6 +198,7 @@ cat > "${FIXTURE}/benchmarks/Beta/benchmark_config.toml" <<'TOML'
 runner = ["self-hosted", "cost$center", "quo\"te", "back\\slash"]
 threads = 16
 TOML
+DETECTOR=(bash -O xpg_echo .github/scripts/detect-changed-benchmarks.sh)
 assert_detection 'benchmarks/Beta' benchmarks/Beta
 MATRIX=$(sed -n 's/^matrix=//p' "${TEST_ROOT}/case-github-output")
 EXPECTED_LABELS=('self-hosted' 'cost$center' 'quo"te' 'back\slash')
@@ -216,11 +220,21 @@ timeout = 90
 TOML
 assert_detection 'benchmarks/Beta' benchmarks/Beta
 MATRIX=$(sed -n 's/^matrix=//p' "${TEST_ROOT}/case-github-output")
+RUNNER_CONFIG=$(
+    cd "${FIXTURE}"
+    bash -O xpg_echo -ec 'source .github/scripts/read-benchmark-config.sh; get_runner_config benchmarks/Beta'
+)
+IFS='|' read -r RUNNER TIMEOUT <<< "${RUNNER_CONFIG}"
+if [[ "${TIMEOUT}" != 90 ]] || ! jq -e '. == ["self-hosted", "cpu|fast"]' <<< "${RUNNER}"; then
+    echo 'get_runner_config must preserve runner labels and timeout under xpg_echo.' >&2
+    exit 1
+fi
 if ! jq -e '.[0] | .runner == ["self-hosted", "cpu|fast"]
     and .timeout == 90 and .julia_version == "1.11"' <<<"${MATRIX}"; then
     echo 'A pipe label must round-trip with its timeout and Julia version.' >&2
     exit 1
 fi
+DETECTOR=(.github/scripts/detect-changed-benchmarks.sh)
 
 cat > "${FIXTURE}/benchmarks/Beta/benchmark_config.toml" <<'TOML'
 runner = ["self-hosted", "a\ufffdz"]

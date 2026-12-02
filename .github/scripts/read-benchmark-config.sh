@@ -128,7 +128,7 @@ get_benchmark_config() {
     records=$(benchmark_config_records "${target}") || return 1
     parse_benchmark_config "${records}" || return 1
     runner_json=$(runner_labels_json ${CFG_LABELS[@]+"${CFG_LABELS[@]}"}) || return 1
-    echo "${runner_json}|${CFG_TIMEOUT}|${CFG_JULIA_VERSION}|${CFG_THREADS}"
+    printf '%s|%s|%s|%s\n' "${runner_json}" "${CFG_TIMEOUT}" "${CFG_JULIA_VERSION}" "${CFG_THREADS}"
 }
 
 # Read a top-level key from a TOML file — the test suites' independent
@@ -151,8 +151,8 @@ read_toml_key() {
 
 # Backwards-compatible alias
 get_runner_config() {
-    local config
+    local config runner timeout
     config=$(get_benchmark_config "$1") || return 1
-    # Return just runner|timeout for existing callers
-    echo "${config}" | cut -d'|' -f1-2
+    IFS='|' read -r runner timeout _ <<< "${config}"
+    printf '%s|%s\n' "${runner}" "${timeout}"
 }

@@ -115,16 +115,21 @@ jobs:
       - uses: julia-actions/cache@v3
 
       - name: Build benchmark
-        run: .github/scripts/build_benchmark.sh "${{ matrix.target }}"
+        shell: bash
+        run: .github/scripts/build_benchmark.sh "$BENCHMARK_TARGET"
         env:
+          BENCHMARK_TARGET: ${{ matrix.target }}
           JULIAHUB_TOKEN: ${{ secrets.JULIAHUB_TOKEN }}
 
       - name: Sanitize artifact name
         if: always()
         id: artifact-name
+        shell: bash
         run: |
-          name=$(echo "${{ matrix.target }}" | tr '/' '-' | tr '.' '-')
-          echo "name=benchmark-${name}" >> "$GITHUB_OUTPUT"
+          name=$(printf '%s' "$BENCHMARK_TARGET" | tr '/.\\":<>|*?\r\n' '-')
+          printf 'name=benchmark-%s\n' "${name}" >> "$GITHUB_OUTPUT"
+        env:
+          BENCHMARK_TARGET: ${{ matrix.target }}
 
       - name: Upload benchmark artifacts
         if: success()
