@@ -13,9 +13,10 @@ macro subprocess(ex, wait = true)
     return quote
         local project = Base.active_project()
         local ex_str = $(string(ex))
-        local threads = get(ENV, "JULIA_NUM_THREADS", string(Threads.nthreads()))
+        local environment = copy(ENV)
+        environment["JULIA_NUM_THREADS"] = get(ENV, "JULIA_NUM_THREADS", string(Threads.nthreads()))
         local command = `$(Base.julia_cmd()) --project=$(project) -e "$(ex_str)"`
-        run(addenv(command, "JULIA_NUM_THREADS" => threads); wait = $(wait))
+        run(setenv(command, environment); wait = $(wait))
     end
 end
 
