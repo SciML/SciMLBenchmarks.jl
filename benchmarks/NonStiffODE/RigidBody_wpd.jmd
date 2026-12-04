@@ -130,7 +130,8 @@ setups = [Dict(:alg=>Vern7(), :tags=>RIGID_BODY_DYNAMIC_RK_TAGS)
           Dict(:alg=>CVODE_Adams(), :tags=>RIGID_BODY_SUNDIALS_MULTISTEP_TAGS)
           Dict(:alg=>lsoda(), :tags=>RIGID_BODY_LSODA_TAGS)
           Dict(:alg=>ddeabm(), :tags=>[RIGID_BODY_ODEINTERFACE_MULTISTEP_TAGS..., :accepted_steps_unavailable])
-          Dict(:alg=>ARKODE(Sundials.Explicit(), order = 6), :tags=>RIGID_BODY_SUNDIALS_RK_TAGS)]
+          Dict(:alg=>ARKODE(Sundials.Explicit(), order = 6), :auto_tags=>false,
+              :tags=>[RIGID_BODY_SUNDIALS_RK_TAGS..., :adaptive, :order_6])]
 wp = WorkPrecisionSet(probs, abstols, reltols, setups; appxsol = test_sol, error_estimates = [:final],
     save_everystep = false, numruns = 100, maxiters = 1000)
 print_work_table(wp, RIGID_BODY_ERROR_FLOOR)
@@ -258,6 +259,9 @@ function assert_work_table_identities(wps, error_floor)
         elseif isequal(alg, IRKGL16(simd = false))
             @assert :scalar in wp.tags && "scalar" in row_tags "scalar IRKGL16 setup $index lacks :scalar"
             @assert :simd ∉ wp.tags && "simd" ∉ row_tags "scalar IRKGL16 setup $index has :simd"
+        end
+        if alg isa ARKODE
+            @assert "order_6" in row_tags && "order_5" ∉ row_tags "ARKODE setup $index must report order 6"
         end
     end
     for tag in (:dynamic, :static, :scalar, :simd, :accepted_steps_unavailable)
