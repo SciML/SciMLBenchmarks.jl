@@ -8,7 +8,8 @@ end
 function _literal_include_path(argument)
     argument isa String && return argument
     Meta.isexpr(argument, :call) && length(argument.args) > 2 || return nothing
-    callee, directory, parts... = argument.args
+    callee, directory = argument.args
+    parts = argument.args[3:end]
     callee === :joinpath && Meta.isexpr(directory, :macrocall) &&
         directory.args[1] === Symbol("@__DIR__") && all(part -> part isa String, parts) ||
         return nothing
