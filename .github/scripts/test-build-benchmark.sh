@@ -47,7 +47,7 @@ cat > "${FIXTURE}/benchmarks/Example/setup.sh" <<'SETUP'
 #!/bin/bash
 set -euo pipefail
 printf 'export SHARED_SETUP=ready\n' >> "${BENCHMARK_ENV_FILE}"
-printf 'setup\n' >> "${FAKE_SETUP_LOG}"
+printf '%s\n' "${BENCHMARK_ENV_FILE}" >> "${FAKE_SETUP_LOG}"
 SETUP
 chmod +x "${FIXTURE}/benchmarks/Example/setup.sh"
 cat > "${FIXTURE}/bin/julia" <<'JULIA'
@@ -67,6 +67,7 @@ for target in benchmarks/Example benchmarks/Example/page.jmd; do
             FAKE_SETUP_LOG="${FIXTURE}/setup.log" "${BUILD_SCRIPT}" "${target}"
     )
     test "$(wc -l < "${FIXTURE}/setup.log")" -eq 1
+    test ! -e "$(dirname "$(cat "${FIXTURE}/setup.log")")"
     test "$(wc -l < "${FIXTURE}/julia.log")" -eq 2
     grep -Fxq -- '--project=. -e using Pkg; Pkg.instantiate(); Pkg.build()' "${FIXTURE}/julia.log"
     grep -Fxq -- "--threads=auto --project=. benchmark.jl ${target}" "${FIXTURE}/julia.log"
