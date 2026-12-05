@@ -67,7 +67,8 @@ const RUN_LENGTH = round.(Int, 10 .^ LinRange(1, 4, 15))   # budget experiment
 const TIME_BUDGET = 6.0         # time-to-success: seconds per (function, trial), restarts included
 const MAX_TTS_ITERS = 100_000   # time-to-success: iterations per restart
 const TTS_CHUNK = 20        # GPU: read back the best cost every this many iterations
-const HYBRID_SWARM_ITERS = 15_000  # swarm iterations before L-BFGS in time-to-success
+const HYBRID_SWARM_ITERS = 15_000  # swarm iterations per HybridPSO run in time-to-success
+const HYBRID_LOCAL_AT = 100        # time-to-success: HybridPSO's L-BFGS phase after this many swarm iterations
 const LOCAL_MAXITERS = 100      # L-BFGS iterations per particle
 # f4, f7, f10 crash the GPU kernels and are excluded.
 suite(D) = filter(f -> nameof(f.f) ∉ (:f4, :f7, :f10), BBOB.bbob_suite(Val(D)))
@@ -231,12 +232,13 @@ optimizers are timed by wrapping the objective to record the first evaluation be
 as in the reference benchmark; the wrapper also ends the run at that hit or once the budget
 has passed. A GPU kernel can't read the clock, so GPU swarms advance in
 chunks of `TTS_CHUNK` iterations, with the best cost checked in between; `HybridPSO` runs
-`HYBRID_SWARM_ITERS` swarm iterations this way, then its L-BFGS phase if the budget has not
-run out. Only the wrapper's own stop is treated as the end of a run; any other solver error
-fails the benchmark. `NLopt.GN_DIRECT()`
-ignores the starting point, so restarts can't help it. The clock starts before the
-optimizer's setup and covers every restart. One untimed warm-up per (optimizer, function,
-dimension) keeps compilation out of the times.
+`HYBRID_LOCAL_AT` swarm iterations this way, then its L-BFGS phase from the current personal
+bests, then the swarm continues where it was, up to `HYBRID_SWARM_ITERS` iterations or the end
+of the budget. `HYBRID_HITS` counts which phase reached the target. Only the wrapper's own
+stop is treated as the end of a run; any other solver error fails the benchmark.
+`NLopt.GN_DIRECT()` ignores the starting point, so restarts can't help it. The clock starts
+before the optimizer's setup and covers every restart. One untimed warm-up per (optimizer,
+function, dimension) keeps compilation out of the times.
 
 ```julia
 struct Stop <: Exception end
@@ -285,6 +287,8 @@ function chunked!(cache, target, t0, maxiters = MAX_TTS_ITERS)
     return Inf
 end
 
+const HYBRID_HITS = Dict(:swarm => 0, :lbfgs => 0, :lbfgs_runs => 0)   # timed trials only
+
 # One run from a fresh random start; return its first-hit time measured from `t0`, or Inf.
 function timed_run(algo, f::BBOBFunction, target, t0, iters = MAX_TTS_ITERS)
     opt = setup[algo]()
@@ -296,11 +300,15 @@ function timed_run(algo, f::BBOBFunction, target, t0, iters = MAX_TTS_ITERS)
         return until_stopped(() -> pso_solve(opt, pso_problem(g, f), iters), hit, stopped)
     elseif opt isa HybridPSO
         cache = SciMLBase.init(pso_problem(x -> pso_objective(f, x), f), opt)
-        t = chunked!(cache.pso_cache, target, t0, HYBRID_SWARM_ITERS)   # PSO phase
-        isfinite(t) && return t
-        clock() - t0 > TIME_BUDGET && return Inf                       # no time left for L-BFGS
+        t = chunked!(cache.pso_cache, target, t0, HYBRID_LOCAL_AT)   # PSO phase
+        isfinite(t) && (HYBRID_HITS[:swarm] += 1; return t)
+        clock() - t0 > TIME_BUDGET && return Inf                     # no time left for L-BFGS
         sol = SciMLBase.solve!(cache; maxiters = 0, local_maxiters = LOCAL_MAXITERS, abstol = 1.0e-8, reltol = 1.0e-8)
-        return _to_f64(sol.objective) < target ? clock() - t0 : Inf   # L-BFGS phase only
+        HYBRID_HITS[:lbfgs_runs] += isfinite(t0)                     # not the warm-up
+        _to_f64(sol.objective) < target && (HYBRID_HITS[:lbfgs] += 1; return clock() - t0)
+        t = chunked!(cache.pso_cache, target, t0, HYBRID_SWARM_ITERS - HYBRID_LOCAL_AT)   # swarm continues
+        isfinite(t) && (HYBRID_HITS[:swarm] += 1)
+        return t
     else
         cache = SciMLBase.init(pso_problem(x -> pso_objective(f, x), f), opt)
         return chunked!(cache, target, t0, iters)
@@ -348,6 +356,7 @@ for l in sort(collect(keys(tts)))
     v = filter(isfinite, tts[l])
     @printf "%-28s final success = %.3f   solved = %3d/%d   median TTS = %s   minutes: sweep %.1f, TTS %.1f\n" l results[l].success_rate[end] length(v) length(tts[l]) (isempty(v) ? "never" : @sprintf("%.3f s", median(v))) MINUTES[(l, :sweep)] MINUTES[(l, :tts)]
 end
+@printf "HybridPSO_LBFGS hits: swarm %d, L-BFGS %d (L-BFGS phases run: %d)\n" HYBRID_HITS[:swarm] HYBRID_HITS[:lbfgs] HYBRID_HITS[:lbfgs_runs]
 ```
 
 ## Plots
