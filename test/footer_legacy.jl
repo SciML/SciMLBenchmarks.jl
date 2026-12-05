@@ -80,3 +80,13 @@ Base.display(capture::FooterCapture, ::MIME"text/markdown", x) =
 end
 
 include("footer_process.jl")
+
+@testset "subprocess environment" begin
+    withenv("JULIA_NUM_THREADS" => "3", "SCIMLBENCHMARKS_SUBPROCESS_SENTINEL" => "preserved") do
+        process = SciMLBenchmarks.@subprocess begin
+            @assert Threads.nthreads() == 3
+            @assert ENV["SCIMLBENCHMARKS_SUBPROCESS_SENTINEL"] == "preserved"
+        end false
+        @test success(process)
+    end
+end

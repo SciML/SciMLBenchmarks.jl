@@ -19,40 +19,41 @@ set -eo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/read-benchmark-config.sh"
 
+CHANGED_FILES="${BENCHMARK_CONFIG_CACHE_DIR}/changed-files"
 if [[ $# -gt 0 ]]; then
     target="${1%/}"
     if [[ -d "${target}" && -f "${target}/Project.toml" ]]; then
-        CHANGED_FILES="${target}/Project.toml"
+        printf '%s\0' "${target}/Project.toml" > "${CHANGED_FILES}"
     elif [[ -f "${target}" && "${target}" == *.jmd ]]; then
-        CHANGED_FILES="${target}"
+        printf '%s\0' "${target}" > "${CHANGED_FILES}"
     else
-        echo "Invalid benchmark target: ${target}" >&2
+        printf 'Invalid benchmark target: %s\n' "${target}" >&2
         exit 1
     fi
 elif [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
     BASE_SHA="${GITHUB_BASE_REF}"
     git fetch origin "${BASE_SHA}" --depth=1 2>/dev/null || true
-    CHANGED_FILES=$(git diff --name-only "origin/${BASE_SHA}...HEAD" -- 'benchmarks/' 2>/dev/null || true)
-    if [[ -z "${CHANGED_FILES}" ]]; then
+    if ! git diff --name-only -z "origin/${BASE_SHA}...HEAD" -- 'benchmarks/' > "${CHANGED_FILES}" 2>/dev/null ||
+        [[ ! -s "${CHANGED_FILES}" ]]; then
         # The three-dot range needs a merge base, which a shallow (--depth=1)
         # fetch of the base lacks once master advances past the PR's branch
         # point — git then aborts with "no merge base". PR builds check out
         # refs/pull/N/merge, so HEAD~1 is the base tip; diffing against it
         # yields exactly the PR's changes without requiring a merge base.
-        CHANGED_FILES=$(git diff --name-only HEAD~1 HEAD -- 'benchmarks/' 2>/dev/null || true)
+        git diff --name-only -z HEAD~1 HEAD -- 'benchmarks/' > "${CHANGED_FILES}" 2>/dev/null || true
     fi
 elif [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
     if [[ -n "${PUSH_BASE_SHA:-}" ]] \
         && [[ ! "${PUSH_BASE_SHA}" =~ ^0+$ ]] \
         && git cat-file -e "${PUSH_BASE_SHA}^{commit}" 2>/dev/null; then
         echo "Diffing against push event base SHA: ${PUSH_BASE_SHA}" >&2
-        CHANGED_FILES=$(git diff --name-only "${PUSH_BASE_SHA}" HEAD -- 'benchmarks/' 2>/dev/null || true)
+        git diff --name-only -z "${PUSH_BASE_SHA}" HEAD -- 'benchmarks/' > "${CHANGED_FILES}" 2>/dev/null || true
     else
         echo "Push event base SHA not available; falling back to HEAD~1 diff" >&2
-        CHANGED_FILES=$(git diff --name-only HEAD~1 -- 'benchmarks/' 2>/dev/null || true)
+        git diff --name-only -z HEAD~1 -- 'benchmarks/' > "${CHANGED_FILES}" 2>/dev/null || true
     fi
 else
-    CHANGED_FILES=$(git diff --name-only HEAD~1 -- 'benchmarks/' 2>/dev/null || true)
+    git diff --name-only -z HEAD~1 -- 'benchmarks/' > "${CHANGED_FILES}" 2>/dev/null || true
 fi
 
 declare -A FILES     # .jmd file -> its project directory
@@ -63,19 +64,19 @@ find_project() {
     local d="$1"
     while [[ "${d}" =~ benchmarks/.* ]]; do
         if [[ -f "${d}/Project.toml" ]]; then
-            echo "${d}"
+            printf '%s\n' "${d}"
             return
         fi
         d="$(dirname "${d}")"
     done
 }
 
-while IFS= read -r f; do
+while IFS= read -r -d '' f; do
     [[ -z "${f}" ]] && continue
     [[ "${f}" == *.jmd && ! -f "${f}" ]] && continue
     proj=$(find_project "$(dirname "${f}")")
     if [[ -z "${proj}" ]]; then
-        echo "::warning::Unable to find project for ${f}"
+        printf '::warning::Unable to find project for %s\n' "${f}"
         continue
     fi
 
@@ -84,7 +85,7 @@ while IFS= read -r f; do
     else
         PROJECTS["${proj}"]=1
     fi
-done <<< "${CHANGED_FILES}"
+done < "${CHANGED_FILES}"
 
 # Build target list: project directories first, then individual .jmd files
 # whose projects are not already being fully rebuilt
@@ -92,9 +93,9 @@ BUILD_TARGETS=()
 
 if [[ ${#PROJECTS[@]} -gt 0 ]]; then
     for proj in "${!PROJECTS[@]}"; do
-        split=$(read_toml_key "${proj}/benchmark_config.toml" "split")
-        split=${split%%#*}
-        if [[ "${split//[[:space:]]/}" == true ]]; then
+        records=$(benchmark_config_records "${proj}")
+        parse_benchmark_config "${records}"
+        if [[ "${CFG_SPLIT}" == true ]]; then
             shopt -s nullglob dotglob
             for f in "${proj}"/*.jmd; do
                 [[ -f "${f}" ]] || continue
@@ -117,29 +118,25 @@ fi
 
 # Output as JSON array of {target, runner, timeout, julia_version} objects for matrix include
 if [[ ${#BUILD_TARGETS[@]} -eq 0 ]]; then
-    echo "has_changes=false" >> "$GITHUB_OUTPUT"
-    echo "matrix=[]" >> "$GITHUB_OUTPUT"
-    echo "No benchmark changes detected."
+    printf 'has_changes=false\nmatrix=[]\n' >> "$GITHUB_OUTPUT"
+    printf 'No benchmark changes detected.\n'
 else
-    echo "has_changes=true" >> "$GITHUB_OUTPUT"
     JSON="["
+    printf 'Detected benchmark targets:\n'
     for i in "${!BUILD_TARGETS[@]}"; do
         target="${BUILD_TARGETS[$i]}"
         config=$(get_benchmark_config "${target}")
-        runner=$(echo "${config}" | cut -d'|' -f1)
-        timeout=$(echo "${config}" | cut -d'|' -f2)
-        julia_version=$(echo "${config}" | cut -d'|' -f3)
+        IFS='|' read -r runner timeout julia_version _ <<< "${config}"
+        entry=$(jq -cn --arg target "${target}" --argjson runner "${runner}" \
+            --argjson timeout "${timeout}" --arg julia_version "${julia_version}" \
+            '{target: $target, runner: $runner, timeout: $timeout, julia_version: $julia_version}')
 
         if [[ $i -gt 0 ]]; then
             JSON+=","
         fi
-        JSON+="{\"target\":\"${target}\",\"runner\":${runner},\"timeout\":${timeout},\"julia_version\":\"${julia_version}\"}"
+        JSON+="${entry}"
+        printf '  %s -> runner=%s timeout=%s julia=%s\n' "${target}" "${runner}" "${timeout}" "${julia_version}"
     done
     JSON+="]"
-    echo "matrix=${JSON}" >> "$GITHUB_OUTPUT"
-    echo "Detected benchmark targets:"
-    for t in "${BUILD_TARGETS[@]}"; do
-        config=$(get_benchmark_config "${t}")
-        echo "  ${t} -> runner=$(echo "${config}" | cut -d'|' -f1) timeout=$(echo "${config}" | cut -d'|' -f2) julia=$(echo "${config}" | cut -d'|' -f3)"
-    done
+    printf 'has_changes=true\nmatrix=%s\n' "${JSON}" >> "$GITHUB_OUTPUT"
 fi
