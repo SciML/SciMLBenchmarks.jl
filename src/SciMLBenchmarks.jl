@@ -6,7 +6,8 @@ using Pkg: Pkg
 using Weave: Weave, tangle, weave
 using PrecompileTools: @compile_workload, @setup_workload
 
-repo_directory = joinpath(@__DIR__, "..")
+include("weave.jl")
+include("weave_subprocess.jl")
 
 macro subprocess(ex, wait = true)
     return quote
@@ -31,55 +32,17 @@ function _benchmark_priority(path)
     end
 end
 
+function _uses_benchmark_project(folder, build_list)
+    return isfile(joinpath(folder, "Project.toml")) && build_list != (:notebook,)
+end
+
 function weave_file(folder, file, build_list = (:script, :github))
-    Weave.set_chunk_defaults!(:error => false)
-    target = joinpath(folder, file)
-    @info("Weaving $(target)")
-
-    if isfile(joinpath(folder, "Project.toml")) && build_list != (:notebook,)
-        @info("Instantiating", folder)
-        Pkg.activate(folder)
-        withenv("JULIA_PKG_PRECOMPILE_AUTO" => "0") do
-            Pkg.instantiate()
-        end
-        Pkg.precompile()
+    if _uses_benchmark_project(folder, build_list)
+        _weave_subprocess(folder, file, build_list, true)
+        return :notebook ∈ build_list ? _notebook_path(folder, file) : nothing
     end
-
-    args = Dict{Symbol, String}(:folder => folder, :file => file)
-    if :script ∈ build_list
-        println("Building Script")
-        dir = joinpath(repo_directory, "script", basename(folder))
-        mkpath(dir)
-        tangle(target; out_path = dir)
-    end
-    if :html ∈ build_list
-        println("Building HTML")
-        dir = joinpath(repo_directory, "html", basename(folder))
-        mkpath(dir)
-        weave(target, doctype = "md2html", out_path = dir, args = args, fig_ext = ".svg")
-    end
-    if :pdf ∈ build_list
-        println("Building PDF")
-        dir = joinpath(repo_directory, "pdf", basename(folder))
-        mkpath(dir)
-        try
-            weave(target, doctype = "md2pdf", out_path = dir, args = args)
-        catch ex
-            @warn "PDF generation failed" exception = (ex, catch_backtrace())
-        end
-    end
-    if :github ∈ build_list
-        println("Building Github Markdown")
-        dir = joinpath(repo_directory, "markdown", basename(folder))
-        mkpath(dir)
-        weave(target, doctype = "github", out_path = dir, args = args)
-    end
-    return if :notebook ∈ build_list
-        println("Building Notebook")
-        dir = joinpath(repo_directory, "notebook", basename(folder))
-        mkpath(dir)
-        Weave.convert_doc(target, joinpath(dir, file[1:(end - 4)] * ".ipynb"))
-    end
+    @info("Weaving $(joinpath(folder, file))")
+    return _render_file(folder, file, build_list)
 end
 
 function weave_all(build_list = (:script, :github))
@@ -105,10 +68,7 @@ function weave_folder(folder, build_list = (:script, :github))
     failures = Tuple{String, String}[]
     for file in weave_files
         try
-            @eval @subprocess begin
-                using SciMLBenchmarks
-                SciMLBenchmarks.weave_file($folder, $file, $build_list)
-            end
+            _weave_subprocess(folder, file, build_list, _uses_benchmark_project(folder, build_list))
         catch e
             @show folder, file
             @error(e)
@@ -117,6 +77,20 @@ function weave_folder(folder, build_list = (:script, :github))
     end
     isempty(failures) || error("weave_folder: $(length(failures)) file(s) failed: $failures")
     return
+end
+
+function _package_status(mode = Pkg.PKGMODE_PROJECT)
+    @static if VERSION >= v"1.4"
+        return sprint(io -> Pkg.status(; io = io, mode = mode))
+    else
+        project = Base.active_project()
+        project === nothing && return Pkg.status(; mode = mode)
+        mode_name = mode == Pkg.PKGMODE_MANIFEST ? "PKGMODE_MANIFEST" : "PKGMODE_PROJECT"
+        code = "empty!(LOAD_PATH); push!(LOAD_PATH, \"@stdlib\"); using Pkg; Pkg.status(mode=Pkg.$mode_name)"
+        julia = joinpath(Sys.BINDIR, Sys.iswindows() ? "julia.exe" : "julia")
+        cmd = `$julia --startup-file=no --project=$project -e $code`
+        return read(cmd, String)
+    end
 end
 
 function bench_footer(folder = nothing, file = nothing)
@@ -158,8 +132,8 @@ function bench_footer(folder = nothing, file = nothing)
         """
     )
 
-    proj = sprint(io -> Pkg.status(io = io))
-    mani = sprint(io -> Pkg.status(io = io, mode = Pkg.PKGMODE_MANIFEST))
+    proj = _package_status()
+    mani = _package_status(Pkg.PKGMODE_MANIFEST)
 
     md = """
     ```
@@ -209,12 +183,12 @@ end
         vinfo = sprint(InteractiveUtils.versioninfo)
 
         # Precompile Pkg.status operations (used in bench_footer)
-        proj_status = sprint(io -> Pkg.status(io = io))
-        manifest_status = sprint(io -> Pkg.status(io = io, mode = Pkg.PKGMODE_MANIFEST))
-
-        # Precompile string operations commonly used
-        chomp(proj_status)
-        chomp(manifest_status)
+        @static if VERSION >= v"1.4"
+            proj_status = _package_status()
+            manifest_status = _package_status(Pkg.PKGMODE_MANIFEST)
+            chomp(proj_status)
+            chomp(manifest_status)
+        end
     end
 end
 
