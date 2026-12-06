@@ -3,7 +3,7 @@ using Printf: @sprintf
 function usable_points(wp)
     return findall(eachindex(wp.times)) do i
         error = wp.errors.final[i]
-        return isfinite(error) && error > 0 && isfinite(wp.times[i]) && wp.times[i] > 0
+        return isfinite(error) && error >= 0 && isfinite(wp.times[i]) && wp.times[i] > 0
     end
 end
 
@@ -190,6 +190,14 @@ function assert_work_table_markdown_fixture()
     lsoda = only(row for row in rows if startswith(row, "| lsoda |"))
     lsoda_columns = strip.(split(lsoda, '|'; keepempty = false))
     @assert lsoda_columns[5] == "—" "lsoda adaptive-step rate should be —, got $(lsoda_columns[5])"
+
+    exact_wp = (
+        name = "ExactEndpoint", prob, times = [0.2, 0.5], errors = (final = [0.01, 0.0],),
+        tags = [:adaptive], dts = nothing, N = 2,
+        stats = [(nf = 11, nf2 = 0, naccept = 3), (nf = 22, nf2 = 2, naccept = 7)],
+    )
+    exact_row = last(split(chomp(work_table_markdown([exact_wp], 0.0)), '\n'))
+    @assert exact_row == "| ExactEndpoint | adaptive | 2/2 | — | — | 0 | 0.5 | 24 | 7 |" exact_row
 
     array_probs = [(tspan = (0.0, 2.0),), (tspan = (0.0, 8.0),)]
     dts = [0.5, 0.25, 0.125]
