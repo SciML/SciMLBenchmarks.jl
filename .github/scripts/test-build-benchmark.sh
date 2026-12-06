@@ -47,7 +47,10 @@ cat > "${FIXTURE}/benchmarks/Example/setup.sh" <<'SETUP'
 #!/bin/bash
 set -euo pipefail
 printf 'export SHARED_SETUP=ready\n' >> "${BENCHMARK_ENV_FILE}"
-printf 'setup\n' >> "${FAKE_SETUP_LOG}"
+mkdir -p setup-config
+touch setup-config/sentinel
+printf 'export setup_dir=%q\n' "${PWD}/setup-config" >> "${BENCHMARK_ENV_FILE}"
+printf '%s\n' "${BENCHMARK_ENV_FILE}" >> "${FAKE_SETUP_LOG}"
 SETUP
 chmod +x "${FIXTURE}/benchmarks/Example/setup.sh"
 cat > "${FIXTURE}/bin/julia" <<'JULIA'
@@ -67,6 +70,8 @@ for target in benchmarks/Example benchmarks/Example/page.jmd; do
             FAKE_SETUP_LOG="${FIXTURE}/setup.log" "${BUILD_SCRIPT}" "${target}"
     )
     test "$(wc -l < "${FIXTURE}/setup.log")" -eq 1
+    test ! -e "$(dirname "$(cat "${FIXTURE}/setup.log")")"
+    test -f "${FIXTURE}/setup-config/sentinel"
     test "$(wc -l < "${FIXTURE}/julia.log")" -eq 2
     grep -Fxq -- '--project=. -e using Pkg; Pkg.instantiate(); Pkg.build()' "${FIXTURE}/julia.log"
     grep -Fxq -- "--threads=auto --project=. benchmark.jl ${target}" "${FIXTURE}/julia.log"
@@ -74,6 +79,6 @@ for target in benchmarks/Example benchmarks/Example/page.jmd; do
     cmp "${FIXTURE}/expected-manifest" "${FIXTURE}/benchmarks/Example/Manifest.toml"
 done
 
-echo 'Folder and file builds both run shared setup, propagate its environment, and preserve Project/Manifest.'
+echo 'Folder and file builds both run shared setup, propagate its environment, preserve Project/Manifest, and clean up only their private setup directory.'
 
 bash "${SCRIPT_DIR}/test-globaloptimization-setup.sh"

@@ -1,5 +1,6 @@
 using SciMLBenchmarks
 using Test
+using Libdl: dlpath
 
 include("footer_legacy.jl")
 
@@ -12,14 +13,83 @@ end
     setup = joinpath(
         dirname(@__DIR__), "benchmarks", "MultiLanguage", "setup.sh"
     )
-    mktemp() do environment_file, io
-        close(io)
-        run(setenv(`bash $setup`, "BENCHMARK_ENV_FILE" => environment_file))
-        @test read(environment_file, String) ==
-            "export PYTHON=\"\"\n" *
-            "export R_HOME=\"*\"\n" *
-            "export CONDA_JL_HOME=\"\${CONDA_JL_HOME:-\${HOME}/.julia/conda/SciMLBenchmarks/MultiLanguage}\"\n" *
-            "export LD_LIBRARY_PATH=\"\${CONDA_JL_HOME}/lib\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}\"\n"
+    mktempdir() do dir
+        shared_depot = joinpath(dir, "shared")
+        mkpath(shared_depot)
+        shared_config = joinpath(shared_depot, "conda-root")
+        write(shared_config, "other-benchmark\n")
+        configure = raw"""
+        julia() {
+            local depot="${JULIA_DEPOT_PATH%;}"
+            depot="${depot%:}"
+            mkdir -p "$depot"
+            printf '%s\n' "$CONDA_JL_HOME" > "$depot/conda-root"
+        }
+        source "$1"
+        """
+        inspect = raw"""
+        source "$1"
+        printf '%s\n' "$CONDA_JL_HOME" "$PYTHON" "$R_HOME"
+        depot="${JULIA_DEPOT_PATH%;}"
+        cat "${depot%:}/conda-root"
+        if [[ $(uname -s) == Linux ]]; then
+            [[ "$PATH" == "$CONDA_JL_HOME/bin:"* ]]
+            grep -F -- "$CONDA_JL_HOME/lib/libstdc++.so.6" /proc/self/maps >/dev/null
+        fi
+        """
+        builds = Tuple{String, String}[]
+        for name in ("first prefix", "second prefix")
+            prefix = joinpath(dir, name)
+            libstdcxx = joinpath(prefix, "lib", "libstdc++.so.6")
+            if Sys.islinux()
+                mkpath(dirname(libstdcxx))
+                cp(realpath(dlpath("libstdc++.so.6")), libstdcxx)
+            end
+            env_file = joinpath(dir, "$name.sh")
+            env = Dict(
+                "BENCHMARK_ENV_FILE" => env_file, "CONDA_JL_HOME" => prefix,
+                "JULIA_DEPOT_PATH" => shared_depot, "PYTHON" => "existing",
+            )
+            run(addenv(`bash -ec $configure -- $setup`, env))
+            push!(builds, (prefix, env_file))
+        end
+        @test readchomp(shared_config) == "other-benchmark"
+        for (prefix, env_file) in builds
+            probe = addenv(`bash -ec $inspect -- $env_file`, "JULIA_DEPOT_PATH" => shared_depot)
+            output = IOBuffer()
+            @test success(pipeline(probe; stdout = output))
+            @test readlines(seekstart(output)) == [prefix, "", joinpath(prefix, "lib", "R"), prefix]
+        end
+    end
+end
+
+@testset "MultiLanguage Windows interpreter paths" begin
+    setup = joinpath(dirname(@__DIR__), "benchmarks", "MultiLanguage", "setup.sh")
+    mktempdir() do dir
+        env_file = joinpath(dir, "exports.sh")
+        configure = raw"""
+        uname() { printf '%s\n' MINGW64_NT; }
+        cygpath() {
+            case "$1" in
+                -aw) printf 'C:\\%s\n' "${2##*/}" ;;
+                -u) printf '/c/conda/Library/bin\n' ;;
+            esac
+        }
+        julia() {
+            [[ "$CONDA_JL_HOME" == 'C:\conda' ]] || return 1
+            if [[ "$*" == *Pkg.instantiate* ]]; then
+                [[ "$JULIA_DEPOT_PATH" == 'C:\depot;' && "$TEMP" == 'C:\tmp' ]]
+            else
+                [[ "$R_HOME" == 'C:\conda\lib\R' && "$PATH" == *:/c/conda/Library/bin ]]
+            fi
+        }
+        source "$1"
+        """
+        probe = addenv(
+            `bash -ec $configure -- $setup`, "BENCHMARK_ENV_FILE" => env_file,
+            "CONDA_JL_HOME" => "C:/conda",
+        )
+        @test success(probe)
     end
 end
 
