@@ -286,8 +286,8 @@ function chunked!(cache, target, t0, maxiters = MAX_TTS_ITERS)
     return Inf
 end
 
-# HybridPSO, timed trials only: when each L-BFGS phase started, and in-budget hits by phase.
-const HYBRID_LOCAL_START = Float64[]
+# HybridPSO, timed trials only: start times of each trial's L-BFGS phases, and in-budget hits by phase.
+const HYBRID_LOCAL_START = Vector{Float64}[]
 const HYBRID_HIT_TIMES = Dict(:swarm => Float64[], :lbfgs => Float64[])
 hybrid_hit(phase, t) = (t <= TIME_BUDGET && push!(HYBRID_HIT_TIMES[phase], t); t)
 
@@ -305,7 +305,7 @@ function timed_run(algo, f::BBOBFunction, target, t0, iters = MAX_TTS_ITERS)
         t = chunked!(cache.pso_cache, target, t0, HYBRID_LOCAL_AT)   # PSO phase
         isfinite(t) && return hybrid_hit(:swarm, t)
         clock() - t0 > TIME_BUDGET && return Inf                     # no time left for L-BFGS
-        isfinite(t0) && push!(HYBRID_LOCAL_START, clock() - t0)      # not the warm-up
+        isfinite(t0) && push!(last(HYBRID_LOCAL_START), clock() - t0)   # not the warm-up
         sol = SciMLBase.solve!(cache; maxiters = 0, local_maxiters = LOCAL_MAXITERS, abstol = 1.0e-8, reltol = 1.0e-8)
         return _to_f64(sol.objective) < target ? hybrid_hit(:lbfgs, clock() - t0) : Inf
     else
@@ -317,6 +317,7 @@ end
 # Restart until the target is hit or `TIME_BUDGET` seconds have passed.
 function time_to_success_one(algo, f::BBOBFunction)
     target, t0 = f.f_opt + Δf, clock()
+    algo == "HybridPSO_LBFGS" && push!(HYBRID_LOCAL_START, Float64[])
     while clock() - t0 < TIME_BUDGET
         t = timed_run(algo, f, target, t0)
         isfinite(t) && return t <= TIME_BUDGET ? t : Inf
@@ -355,7 +356,8 @@ for l in sort(collect(keys(tts)))
     v = filter(isfinite, tts[l])
     @printf "%-28s final success = %.3f   solved = %3d/%d   median TTS = %s   minutes: sweep %.1f, TTS %.1f\n" l results[l].success_rate[end] length(v) length(tts[l]) (isempty(v) ? "never" : @sprintf("%.3f s", median(v))) MINUTES[(l, :sweep)] MINUTES[(l, :tts)]
 end
-@printf "HybridPSO_LBFGS: solved by the swarm %d, by L-BFGS %d; L-BFGS phases run %d, median start %.3f s\n" length(HYBRID_HIT_TIMES[:swarm]) length(HYBRID_HIT_TIMES[:lbfgs]) length(HYBRID_LOCAL_START) (isempty(HYBRID_LOCAL_START) ? NaN : median(HYBRID_LOCAL_START))
+first_lbfgs = [first(v) for v in HYBRID_LOCAL_START if !isempty(v)]
+@printf "HybridPSO_LBFGS: solved by the swarm %d, by L-BFGS %d; L-BFGS phases run %d in %d trials, first one starts at %.3f s (median)\n" length(HYBRID_HIT_TIMES[:swarm]) length(HYBRID_HIT_TIMES[:lbfgs]) sum(length, HYBRID_LOCAL_START; init = 0) length(HYBRID_LOCAL_START) (isempty(first_lbfgs) ? NaN : median(first_lbfgs))
 ```
 
 ## Plots
@@ -366,7 +368,12 @@ const MARKERS = [
     :xcross, :star4, :star5, :hexagon, :star6, :ltriangle, :rtriangle,
 ]
 const LINESTYLES = [:solid, :dash, :dot, :dashdot, (:dot, :dense)]
-const STYLE = Dict(l => (MARKERS[mod1(i, end)], LINESTYLES[mod1(i, end)]) for (i, l) in enumerate(LABELS))
+const COLORS = Makie.to_colormap(:tab20)[[1:2:20; 2:2:20]]   # 20 distinct colours, strong ones first
+const HIGHLIGHT = "HybridPSO_LBFGS"                          # drawn thick and black
+const STYLE = Dict(
+    l => (MARKERS[mod1(i, end)], LINESTYLES[mod1(i, end)], l == HIGHLIGHT ? :black : COLORS[mod1(i, end)])
+        for (i, l) in enumerate(LABELS)
+)
 
 # xs, ys: Dict label => vector. Legend ordered by each curve's final y value.
 function plot_curves(xs, ys; xlabel, ylabel, xlims = (nothing, nothing), ylims = (0, 1), best_is_high = true)
@@ -374,8 +381,12 @@ function plot_curves(xs, ys; xlabel, ylabel, xlims = (nothing, nothing), ylims =
     fig = Figure(size = (1100, 450))
     ax = Axis(fig[1, 1]; xscale = log10, xlabel, ylabel, limits = (xlims..., ylims...))
     for l in order
-        marker, linestyle = STYLE[l]
-        scatterlines!(ax, xs[l], ys[l]; label = l, marker, linestyle, linewidth = 2, markersize = 6)
+        marker, linestyle, color = STYLE[l]
+        hl = l == HIGHLIGHT
+        scatterlines!(
+            ax, xs[l], ys[l]; label = l, marker, linestyle, color,
+            linewidth = hl ? 4 : 1.5, markersize = hl ? 9 : 5
+        )
     end
     Legend(fig[1, 2], ax; framevisible = false)
     return fig
@@ -417,9 +428,10 @@ plot_curves(
 For a time T (x), the fraction of (function, trial) runs that had already reached the
 target by T seconds (y). Every optimizer ran, with restarts, for the full `TIME_BUDGET` on
 every problem it did not solve, so the axis ends at the budget and the right edge is a
-like-for-like comparison. This is where the GPU gets credit for cheap evaluations. The black
-dot marks the median time at which `HybridPSO_LBFGS` starts an L-BFGS phase; the ticks at the
-bottom mark each of its hits, by the phase that reached the target.
+like-for-like comparison. This is where the GPU gets credit for cheap evaluations.
+`HybridPSO_LBFGS` is the thick black line. The shading under it splits its solved runs by the
+phase that reached the target: grey for the swarm, red for L-BFGS. The red dashed line is the
+median time at which a run's first L-BFGS phase starts.
 
 ```julia
 finite = filter(isfinite, reduce(vcat, values(tts); init = Float64[]))
@@ -432,16 +444,17 @@ fig = plot_curves(
     Dict(l => cdf(tts[l]) for l in LABELS);
     xlabel = "Wall time (s)", ylabel = "Success rate"
 )
-if haskey(tts, "HybridPSO_LBFGS") && !isempty(HYBRID_LOCAL_START)
+if haskey(tts, HIGHLIGHT) && !isempty(first_lbfgs)
     ax = fig.content[1]
-    h = tts["HybridPSO_LBFGS"]
-    T = median(HYBRID_LOCAL_START)
+    n = length(tts[HIGHLIGHT])
+    by_swarm = [count(<=(T), HYBRID_HIT_TIMES[:swarm]) / n for T in thresholds]
     marks = [
-        scatter!(ax, [T], [count(<=(T), h) / length(h)]; color = :black, markersize = 14),
-        scatter!(ax, HYBRID_HIT_TIMES[:swarm], fill(0.03, length(HYBRID_HIT_TIMES[:swarm])); marker = :vline, color = :gray40),
-        scatter!(ax, HYBRID_HIT_TIMES[:lbfgs], fill(0.07, length(HYBRID_HIT_TIMES[:lbfgs])); marker = :vline, color = :red),
+        band!(ax, thresholds, zero(by_swarm), by_swarm; color = (:gray, 0.35)),
+        band!(ax, thresholds, by_swarm, cdf(tts[HIGHLIGHT]); color = (:red, 0.25)),
+        vlines!(ax, median(first_lbfgs); color = :red, linestyle = :dash, linewidth = 2),
     ]
-    axislegend(ax, marks, ["HybridPSO: L-BFGS starts (median)", "HybridPSO hit by the swarm", "HybridPSO hit by L-BFGS"]; position = :lt)
+    labels = ["HybridPSO: solved by the swarm", "HybridPSO: solved by L-BFGS", "HybridPSO: first L-BFGS phase starts (median)"]
+    axislegend(ax, marks, labels; position = :lt)
 end
 fig
 ```
