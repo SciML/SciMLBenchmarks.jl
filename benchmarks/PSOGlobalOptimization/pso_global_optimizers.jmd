@@ -27,7 +27,7 @@ objective below `f_opt + 1e-6`. Two experiments are run:
    heatmap and distance plots. Success rates are pooled over dimensions 3, 5 and 10.
 2. **Time-to-success experiment.** Every optimizer gets 6 s per (function, trial), restarting
    from a fresh random start after each failed run (up to 100,000 iterations per run;
-   `HybridPSO`: up to 15,000 swarm iterations, then L-BFGS). We record when it first hits the target
+   `HybridPSO`: 100 swarm iterations, then L-BFGS). We record when it first hits the target
    and plot the fraction of runs solved by each time.
 
 Everything is evaluated in `Float64`: BBOB's `f_opt` is of order 100 and `eps(100f0) ≈ 8e-6`
@@ -67,8 +67,7 @@ const RUN_LENGTH = round.(Int, 10 .^ LinRange(1, 4, 15))   # budget experiment
 const TIME_BUDGET = 6.0         # time-to-success: seconds per (function, trial), restarts included
 const MAX_TTS_ITERS = 100_000   # time-to-success: iterations per restart
 const TTS_CHUNK = 20        # GPU: read back the best cost every this many iterations
-const HYBRID_SWARM_ITERS = 15_000  # swarm iterations per HybridPSO run in time-to-success
-const HYBRID_LOCAL_AT = 100        # time-to-success: HybridPSO's L-BFGS phase after this many swarm iterations
+const HYBRID_LOCAL_AT = 100        # time-to-success: HybridPSO's swarm iterations per run, before L-BFGS
 const LOCAL_MAXITERS = 100      # L-BFGS iterations per particle
 # f4, f7, f10 crash the GPU kernels and are excluded.
 suite(D) = filter(f -> nameof(f.f) ∉ (:f4, :f7, :f10), BBOB.bbob_suite(Val(D)))
@@ -83,11 +82,11 @@ Baselines are chained: 90% of the budget to the global method, 10% to a Nelder-M
 optimizer: Metaheuristics' `DE` and `ECA` keep their population between solves, so a reused
 instance carries a 3-dimensional population into the 5- and 10-dimensional problems.
 
-The baselines use library defaults. `HybridPSO` runs up to 15,000 swarm iterations and then
-100 L-BFGS iterations per restart. Its swarm uses competitive learning (`competitive = true`:
+The baselines use library defaults. `HybridPSO` runs its swarm and then up to
+`LOCAL_MAXITERS` L-BFGS iterations from the personal bests. Its swarm uses competitive learning (`competitive = true`:
 particles meet in random pairs and the loser learns from the winner and the swarm mean), and
 every particle also refines its personal best with a differential step from other personal
-bests (`refine = true`); both need long swarm runs. It also uses its own particle count,
+bests (`refine = true`). It also uses its own particle count,
 `HYBRID_PARTICLES` = 25,000, against 50,000 for the swarm-only GPU methods.
 
 ```julia
@@ -232,10 +231,9 @@ optimizers are timed by wrapping the objective to record the first evaluation be
 as in the reference benchmark; the wrapper also ends the run at that hit or once the budget
 has passed. A GPU kernel can't read the clock, so GPU swarms advance in
 chunks of `TTS_CHUNK` iterations, with the best cost checked in between; `HybridPSO` runs
-`HYBRID_LOCAL_AT` swarm iterations this way, then its L-BFGS phase from the current personal
-bests, then the swarm continues where it was, up to `HYBRID_SWARM_ITERS` iterations or the end
-of the budget. The benchmark records when each L-BFGS phase starts and which phase reached the
-target. Only the wrapper's own
+`HYBRID_LOCAL_AT` swarm iterations this way, then its L-BFGS phase from the personal bests;
+if that misses the target, the whole hybrid restarts with a new swarm. The benchmark records
+when each L-BFGS phase starts and which phase reached the target. Only the wrapper's own
 stop is treated as the end of a run; any other solver error fails the benchmark.
 `NLopt.GN_DIRECT()` ignores the starting point, so restarts can't help it. The clock starts
 before the optimizer's setup and covers every restart. One untimed warm-up per (optimizer,
@@ -309,9 +307,7 @@ function timed_run(algo, f::BBOBFunction, target, t0, iters = MAX_TTS_ITERS)
         clock() - t0 > TIME_BUDGET && return Inf                     # no time left for L-BFGS
         isfinite(t0) && push!(HYBRID_LOCAL_START, clock() - t0)      # not the warm-up
         sol = SciMLBase.solve!(cache; maxiters = 0, local_maxiters = LOCAL_MAXITERS, abstol = 1.0e-8, reltol = 1.0e-8)
-        _to_f64(sol.objective) < target && return hybrid_hit(:lbfgs, clock() - t0)
-        t = chunked!(cache.pso_cache, target, t0, HYBRID_SWARM_ITERS - HYBRID_LOCAL_AT)   # swarm continues
-        return isfinite(t) ? hybrid_hit(:swarm, t) : t
+        return _to_f64(sol.objective) < target ? hybrid_hit(:lbfgs, clock() - t0) : Inf
     else
         cache = SciMLBase.init(pso_problem(x -> pso_objective(f, x), f), opt)
         return chunked!(cache, target, t0, iters)
@@ -422,7 +418,7 @@ For a time T (x), the fraction of (function, trial) runs that had already reache
 target by T seconds (y). Every optimizer ran, with restarts, for the full `TIME_BUDGET` on
 every problem it did not solve, so the axis ends at the budget and the right edge is a
 like-for-like comparison. This is where the GPU gets credit for cheap evaluations. The black
-dot marks the median time at which `HybridPSO_LBFGS` starts its L-BFGS phase; the ticks at the
+dot marks the median time at which `HybridPSO_LBFGS` starts an L-BFGS phase; the ticks at the
 bottom mark each of its hits, by the phase that reached the target.
 
 ```julia
