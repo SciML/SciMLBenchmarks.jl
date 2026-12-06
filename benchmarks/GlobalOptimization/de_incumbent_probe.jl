@@ -1,5 +1,6 @@
 using Random
-using BlackBoxOptimizationBenchmarking: bbob_suite, BenchmarkSetup, solve_problem
+using BlackBoxOptimizationBenchmarking: bbob_suite
+using Optimization: OptimizationProblem, solve
 using OptimizationEvolutionary: DE
 using OptimizationOptimJL: NelderMead
 
@@ -16,11 +17,12 @@ function (tracked::BestObserved)(u)
     return value
 end
 
-function run_stage(setup, f, budget; u0)
+function run_stage(method, f, budget; u0, lb = nothing, ub = nothing)
     tracked = BestObserved(f, Inf, 0)
-    sol = solve_problem(setup, tracked, 3, budget; u0)
+    problem = OptimizationProblem((u, _) -> tracked(u), u0; lb, ub)
+    sol = solve(problem, method; maxiters = budget)
     fresh = f(sol.u)
-    println("stage = ", setup.method)
+    println("stage = ", method)
     println("budget = ", budget)
     println("reported objective = ", sol.objective)
     println("fresh objective at returned point = ", fresh)
@@ -32,15 +34,15 @@ end
 Random.seed!(4471)
 f = bbob_suite(Val(3))[3]
 u0 = [1.0, -1.0, 0.5]
-de_setup = BenchmarkSetup(DE(), isboxed = true)
-de_sol, de_count, de_fresh, de_best = run_stage(de_setup, f, 9; u0)
+de_sol, de_count, de_fresh, de_best = run_stage(
+    DE(), f, 9; u0, lb = fill(-5.5, length(u0)), ub = fill(5.5, length(u0))
+)
 de_matches_point = de_sol.objective ≈ de_fresh
 de_matches_best = de_sol.objective ≈ de_best
 println("DE objective matches returned point = ", de_matches_point)
 println("DE objective matches best observation = ", de_matches_best)
 
-nm_setup = BenchmarkSetup(NelderMead(), isboxed = false)
-nm_sol, nm_count, nm_fresh, nm_best = run_stage(nm_setup, f, 1; u0 = de_sol.u)
+nm_sol, nm_count, nm_fresh, nm_best = run_stage(NelderMead(), f, 1; u0 = de_sol.u)
 @assert nm_sol.objective ≈ nm_fresh
 @assert nm_sol.objective ≈ nm_best
 println("final objective = ", nm_sol.objective)
