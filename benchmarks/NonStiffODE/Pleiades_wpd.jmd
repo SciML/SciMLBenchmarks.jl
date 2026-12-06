@@ -54,7 +54,7 @@ const PLEIADES_ODEINTERFACE_EXTRAPOLATION_TAGS = [:odeinterface, :extrapolation,
 const PLEIADES_SUNDIALS_RK_TAGS = [:sundials, :explicit_rk, :nonstiff]
 const PLEIADES_SUNDIALS_MULTISTEP_TAGS = [:sundials, :adams, :multistep, :nonstiff]
 const PLEIADES_LSODA_TAGS = [:lsoda, :multistep, :nonstiff]
-const PLEIADES_SDC_TAGS = [:ordinarydiffeq, :sdc, :nonstiff]
+const PLEIADES_SDC_TAGS = [:explicit, :adaptive, :ordinarydiffeq, :sdc, :nonstiff]
 
 function assert_work_table_identities(wps)
     @assert length(wps.wps) == length(wps.setups)
@@ -293,8 +293,10 @@ value, which already reaches the same order-7 cap, so both updates are order
 ```julia
 setups = [Dict(:alg=>Tsit5(), :tags=>PLEIADES_RK_TAGS)
           Dict(:alg=>Vern9(), :tags=>PLEIADES_RK_TAGS)
-          Dict(:alg=>SDC(sweeper = SDCSweeper.FE, num_nodes = 4, num_sweeps = 4), :tags=>PLEIADES_SDC_TAGS)
-          Dict(:alg=>SDC(sweeper = SDCSweeper.FE, num_nodes = 4, num_sweeps = 7), :tags=>PLEIADES_SDC_TAGS)]
+          Dict(:alg=>SDC(sweeper = SDCSweeper.FE, num_nodes = 4, num_sweeps = 4),
+              :auto_tags => false, :tags => [:order_5, PLEIADES_SDC_TAGS...])
+          Dict(:alg=>SDC(sweeper = SDCSweeper.FE, num_nodes = 4, num_sweeps = 7),
+              :auto_tags => false, :tags => [:order_7, PLEIADES_SDC_TAGS...])]
 solnames = ["Tsit5", "Vern9", "SDC-FE (4 nodes, 4 sweeps)", "SDC-FE (4 nodes, 7 sweeps)"]
 wp = WorkPrecisionSet(prob, abstols, reltols, setups; appxsol = test_sol, error_estimates = [:final], names = solnames,
     save_everystep = false, verbose = SciMLLogging.None(), numruns = 100)
@@ -346,6 +348,10 @@ smooth non-stiff problem.
 
 ```julia; echo=false; results="hidden"; error=false
 let
+    for (series, order) in zip(wp.wps[3:4], (:order_5, :order_7))
+        @assert all(in(series.tags), (:explicit, :adaptive, order)) "$(series.name) lacks its explicit, adaptive, or order tag"
+        @assert :implicit ∉ series.tags "$(series.name) is tagged as implicit"
+    end
     for w in low_order_wp.wps, metric in propertynames(w.errors)
         metric === :final || @assert !any(isfinite, getproperty(w.errors, metric)) "low-order $(w.name) stores a finite $metric error"
     end
@@ -353,13 +359,28 @@ let
     @assert !sol_endpoint.dense
     @assert length(tighter_ref.t) == 2
     @assert !tighter_ref.dense
-    dense_wp = WorkPrecisionSet(prob, abstols, reltols, low_order_setups; appxsol = sol,
-        error_estimates = [:final], save_everystep = false, verbose = SciMLLogging.None(), numruns = 1, maxiters = 10000)
+    @assert ref_floor <= PLEIADES_ERROR_FLOOR
+    audit_options = (; save_everystep = false, verbose = SciMLLogging.None(), numruns = 1, maxiters = 10000)
+    stored_wp = WorkPrecisionSet(prob, abstols, reltols, low_order_setups; appxsol = sol,
+        error_estimates = [:final], audit_options...)
+    dense_wp = WorkPrecisionSet(prob, abstols, reltols, low_order_setups; appxsol = test_sol_dense,
+        audit_options...)
+    assert_work_table_identities(stored_wp)
     assert_work_table_identities(dense_wp)
-    for (w, d) in zip(low_order_wp.wps, dense_wp.wps)
-        @assert isequal(w.errors.final, d.errors.final) "low-order $(w.name) endpoint errors differ"
-        for (a, b) in zip(w.stats, d.stats), field in fieldnames(typeof(a))
-            @assert isequal(getfield(a, field), getfield(b, field)) "low-order $(w.name) $field differs"
+    for (w, s, d) in zip(low_order_wp.wps, stored_wp.wps, dense_wp.wps)
+        @assert isequal(w.errors.final, s.errors.final) "low-order $(w.name) stored endpoint errors differ"
+        @assert isfinite.(w.times) == isfinite.(d.times) "low-order $(w.name) solve success differs"
+        for (endpoint_error, dense_error) in zip(w.errors.final, d.errors.final)
+            @assert isfinite(endpoint_error) == isfinite(dense_error) "low-order $(w.name) endpoint error availability differs"
+            if isfinite(endpoint_error)
+                @assert abs(endpoint_error - dense_error) <= PLEIADES_ERROR_FLOOR "low-order $(w.name) endpoint errors differ by more than $PLEIADES_ERROR_FLOOR"
+            end
+        end
+        for (endpoint_stats, stored_stats, dense_stats) in zip(w.stats, s.stats, d.stats),
+                field in fieldnames(typeof(endpoint_stats))
+            value = getfield(endpoint_stats, field)
+            @assert isequal(value, getfield(stored_stats, field)) &&
+                isequal(value, getfield(dense_stats, field)) "low-order $(w.name) $field differs"
         end
     end
 end
