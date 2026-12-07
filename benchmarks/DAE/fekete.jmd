@@ -721,10 +721,12 @@ To re-enable the sweep, restore `mtkprob` to `probs` and the
 
 Some DASKR and `radau` solves in the diagrams below do not reach
 $t = 1000$. `WorkPrecisionSet` records such solves as `NaN`, so the plots
-drop them. This chunk runs both solvers on every tolerance pair used below
-and prints where each solve ends.
+drop them. This endpoint-only chunk runs both solvers with
+`save_everystep = false`, as in the final-value diagrams, on every tolerance
+pair used below and prints where each solve ends.
 
 ```julia
+ts_grid = [0.0; 10.0 .^ range(-3, 3, length = 100)]
 tol_pairs = [(1e-5, 1e-4), (1e-6, 1e-5), (1e-7, 1e-6), (1e-8, 1e-7),
              (1e-7, 1e-4), (1e-8, 1e-5), (1e-9, 1e-6), (1e-10, 1e-7)]
 for (atol_, rtol_) in tol_pairs
@@ -749,7 +751,9 @@ DASKR reaches $t = 1000$ at (abstol, reltol) = (1e-5, 1e-4), (1e-7, 1e-6),
 (1e-8, 1e-7) and (1e-8, 1e-5). At (1e-6, 1e-5) it fails the error test, and at
 (1e-9, 1e-6) and (1e-10, 1e-7) its Newton iteration fails. At `(1e-7, 1e-4)`, the
 diagnostic above reports the DASKR return code and last saved time.
-These solves contribute no points to the diagrams below.
+These solves contribute no points to the final-value diagrams below. Saving
+on the timeseries grid can change where a solve stops; the check after the
+timeseries diagram compares both save modes.
 The failures are in the Fortran code, which is designed for index-0 and
 index-1 systems, while this formulation is index 2. The DASKR messages
 printed during the benchmarks below come from these solves.
@@ -785,10 +789,10 @@ setups = [
 
 labels = ["Rodas4 (MM)" "Rodas5P (MM)" "FBDF (MM)" "QNDF (MM)" "NordsieckBDF (MM)" "IDA (DAE)" "DASKR (DAE)"]
 
-wp = WorkPrecisionSet(probs, abstols, reltols, setups;
+wp_final = WorkPrecisionSet(probs, abstols, reltols, setups;
     names = labels, save_everystep = false, appxsol = refs,
     maxiters = Int(1e7), numruns = 1)
-plot(wp, title = "Fekete Problem: All Formulations (High Tol)")
+plot(wp_final, title = "Fekete Problem: All Formulations (High Tol)")
 ```
 
 Solver performance differs significantly between the residual DAE and
@@ -815,9 +819,34 @@ setups = [
 labels = ["Rodas4 (MM)" "Rodas5P (MM)" "FBDF (MM)" "QNDF (MM)" "NordsieckBDF (MM)" "radau (MM)" "IDA (DAE)" "DASKR (DAE)"]
 
 wp = WorkPrecisionSet(probs, abstols, reltols, setups; error_estimate = :l2,
-    names = labels, saveat = [0.0; 10.0 .^ range(-3, 3, length = 100)], appxsol = refs,
+    names = labels, saveat = ts_grid, appxsol = refs,
     maxiters = Int(1e7), numruns = 1)
 plot(wp, title = "Fekete Problem: Timeseries (L2)")
+```
+
+This chunk solves DASKR in both save modes, and `radau` on the timeseries
+grid, at each tolerance pair above. A point is in a diagram exactly when the
+solve succeeds, reaches $t = 1000$ and has a finite error.
+
+```julia
+cases = (("DASKR", "final", wp_final, 7, daeprob, DASKR.daskr(), :final,
+          (save_everystep = false, verbose = false)),
+         ("DASKR", "timeseries", wp, 8, daeprob, DASKR.daskr(), :l2,
+          (saveat = ts_grid, verbose = false)),
+         ("radau", "timeseries", wp, 6, mmprob, radau(), :l2, (saveat = ts_grid,)))
+for (name, mode, wp_, i, prob_, alg_, est, kw) in cases, k in eachindex(abstols)
+    s = solve(prob_, alg_; abstol = abstols[k], reltol = reltols[k],
+              maxiters = Int(1e7), kw...)
+    err = appxtrue(s, ref_sol).errors[est]
+    plotted = getproperty(wp_.wps[i].errors, est)[k]
+    expected = SciMLBase.successful_retcode(s) && s.t[end] == tspan[2] && isfinite(err)
+    println(rpad(name, 6), rpad(mode, 11), "abstol = ", rpad(abstols[k], 6),
+            " retcode = ", rpad(string(s.retcode), 16), " t_final = ",
+            rpad(round(s.t[end], sigdigits = 4), 7), " error = ", err,
+            " plotted = ", plotted)
+    @assert isfinite(plotted) == expected
+    expected && @assert isapprox(plotted, err; rtol = 1e-6)
+end
 ```
 
 ### Low Tolerances
