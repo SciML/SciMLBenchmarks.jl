@@ -71,15 +71,18 @@ function lorenz(u, p, t)
     return SVector{3, T}(du1, du2, du3)
 end
 
-lorenz_parameters(n, T) = range(zero(T), T(21); length = max(n, 2))[1:n]
+function lorenz_parameters(n, T)
+    plist = range(zero(T), T(21); length = max(n, 2))[1:n]
+    return plist
+end
 
 function make_ensemble(n; T::Type = Float32)
     u0 = SVector{3, T}(1, 0, 0)
     tspan = (zero(T), one(T))
     p = SVector{1, T}(21)
-    plist = lorenz_parameters(n, T)
+    rhos = lorenz_parameters(n, T)
     prob = ODEProblem{false}(lorenz, u0, tspan, p)
-    prob_func = (prob, ctx) -> remake(prob, p = SVector{1, T}(plist[ctx.sim_id]))
+    prob_func = (prob, ctx) -> remake(prob, p = SVector{1, T}(rhos[ctx.sim_id]))
     return EnsembleProblem(prob, prob_func = prob_func, safetycopy = false)
 end
 
