@@ -587,7 +587,7 @@ function warmup_solvers(
     for solver_name in solvers
         sync_warmup_worker!()
         if hard_timeout && solver_name in WARMUP_FAILED_SOLVERS
-            @printf("  %-18s %-24s skipped (prior warm-up timeout)\n", solver_name, "-")
+            @printf("  %-18s %-24s not retrying warm-up\n", solver_name, "-")
             continue
         end
         if hard_timeout && solver_warmed_here(solver_name)
@@ -613,16 +613,13 @@ function warmup_solvers(
             elapsed_seconds(started)
         )
 
-        if hard_timeout
-            sync_warmup_worker!()
-            if row.status == "TIMEOUT" || row.retcode in ("HARD_TIMEOUT", "WORKER_FAILED")
-                push!(WARMUP_FAILED_SOLVERS, solver_name)
-            elseif BENCHMARK_WORKER[] in workers()
-                mark_solver_warmed!(solver_name)
-            end
-        else
+        if row.status == "OK" && hard_timeout
+            mark_solver_warmed!(solver_name)
+        elseif row.status == "OK"
             WARMED_ON_WORKER[] = -1
             push!(WARMED_SOLVERS, solver_name)
+        elseif row.status in ("SKIPPED", "TIMEOUT") || row.retcode == "WORKER_FAILED"
+            push!(WARMUP_FAILED_SOLVERS, solver_name)
         end
     end
     return DataFrame(rows)
@@ -642,10 +639,12 @@ const BENCHMARK_WORKER_STARTUP_TIMEOUT_SECONDS = 600.0
 const BENCHMARK_WORKER = Ref{Int}(0)
 # Worker PID after setpgid(0,0); used for process-group cleanup (public getpid).
 const BENCHMARK_WORKER_PGID = Ref{Int}(0)
+# Write end of the watchdog pipe for BENCHMARK_WORKER_PGID.
+const BENCHMARK_WORKER_WATCHDOG = Ref{Union{Nothing, IO}}(nothing)
 # Solvers successfully warmed on WARMED_ON_WORKER; cleared when the worker is replaced.
 const WARMED_ON_WORKER = Ref{Int}(0)
 const WARMED_SOLVERS = Set{String}()
-# Solvers whose warm-up hung once; do not retry warm-up (avoids restart loops).
+# Solvers whose warm-up hung, crashed or was skipped; retrying cannot warm them.
 const WARMUP_FAILED_SOLVERS = Set{String}()
 
 hard_timeout_seconds(maxtime = SOLVE_TIMEOUT_SECONDS) =
@@ -733,6 +732,14 @@ function kill_process_group(pgid::Integer)
     return ccall(:kill, Cint, (Cint, Cint), -Cint(pgid), sigkill) == 0
 end
 
+# The worker has its own process group and cannot notice a disconnect while in native
+# code. This detached shell kills the group at EOF on its stdin, which the OS delivers
+# however the controller exits.
+function start_worker_watchdog(pgid::Integer)
+    script = "while read -r _; do :; done; kill -9 -$pgid"
+    return open(pipeline(detach(`sh -c $script`); stderr = devnull), "w")
+end
+
 function configure_worker_process_group(worker)
     pgid = remotecall_fetch(
         Core.eval, worker, Main, quote
@@ -745,6 +752,7 @@ function configure_worker_process_group(worker)
         end
     )
     BENCHMARK_WORKER_PGID[] = pgid
+    BENCHMARK_WORKER_WATCHDOG[] = start_worker_watchdog(pgid)
     return pgid
 end
 
@@ -810,6 +818,12 @@ function kill_benchmark_worker(worker)
         rmprocs(worker; waitfor = 60)
     end
 
+    watchdog = BENCHMARK_WORKER_WATCHDOG[]
+    if watchdog !== nothing
+        close(watchdog)
+        wait(watchdog)
+        BENCHMARK_WORKER_WATCHDOG[] = nothing
+    end
     BENCHMARK_WORKER[] = 0
     BENCHMARK_WORKER_PGID[] = 0
     empty!(WARMED_SOLVERS)
@@ -1058,6 +1072,12 @@ function median_attempted_secs(status, secs)
     return isempty(attempted) ? NaN : median(attempted)
 end
 
+# A killed or crashed worker leaves NaN for the timings it never reported.
+function over_recorded(f, values)
+    recorded = filter(isfinite, values)
+    return isempty(recorded) ? NaN : f(recorded)
+end
+
 function summarize_results(results)
     hasproperty(results, :verified_success) || add_quality_columns!(results)
 
@@ -1075,8 +1095,8 @@ function summarize_results(results)
         :status => (x -> count(==("SKIPPED"), x)) => :skipped_runs,
         :retcode => length => :total_runs,
         [:status, :secs] => median_attempted_secs => :median_secs,
-        :compile_secs => median => :median_compile_secs,
-        :compile_secs => sum => :total_compile_secs,
+        :compile_secs => (x -> over_recorded(median, x)) => :median_compile_secs,
+        :compile_secs => (x -> over_recorded(sum, x)) => :total_compile_secs,
     )
 
     summary.completion_rate = round.(summary.completed_runs ./ summary.total_runs .* 100; digits = 1)
