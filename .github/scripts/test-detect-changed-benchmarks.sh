@@ -8,7 +8,7 @@ trap 'rm -rf "${TEST_ROOT}"' EXIT
 
 FIXTURE="${TEST_ROOT}/fixture"
 mkdir -p "${FIXTURE}/.github/scripts" "${FIXTURE}/benchmarks/Alpha" \
-    "${FIXTURE}/benchmarks/Beta" "${TEST_ROOT}/bin"
+    "${FIXTURE}/benchmarks/Beta" "${FIXTURE}/benchmarks/NonStiffODE" "${TEST_ROOT}/bin"
 cp "${REPO_ROOT}/.github/scripts/detect-changed-benchmarks.sh" \
     "${REPO_ROOT}/.github/scripts/read-benchmark-config.sh" "${FIXTURE}/.github/scripts/"
 cp "${REPO_ROOT}/.github/benchmark_defaults.toml" "${FIXTURE}/.github/"
@@ -17,6 +17,11 @@ printf '[deps]\n' > "${FIXTURE}/benchmarks/Alpha/Project.toml"
 printf 'julia_version = "1.11.9"\n' > "${FIXTURE}/benchmarks/Alpha/Manifest.toml"
 printf '[deps]\n' > "${FIXTURE}/benchmarks/Beta/Project.toml"
 printf 'julia_version = "1.11.9"\n' > "${FIXTURE}/benchmarks/Beta/Manifest.toml"
+printf '[deps]\n' > "${FIXTURE}/benchmarks/NonStiffODE/Project.toml"
+printf 'julia_version = "1.12.7"\n' > "${FIXTURE}/benchmarks/NonStiffODE/Manifest.toml"
+printf '# Lotka-Volterra work precision\n' > "${FIXTURE}/benchmarks/NonStiffODE/LotkaVolterra_wpd.jmd"
+printf '# Pleiades work precision\n' > "${FIXTURE}/benchmarks/NonStiffODE/Pleiades_wpd.jmd"
+printf '# Shared suite helper\n' > "${FIXTURE}/benchmarks/workprecision_suite.jl"
 
 git -C "${FIXTURE}" init -q -b master
 git -C "${FIXTURE}" config user.name "Detector Test"
@@ -182,3 +187,26 @@ if (cd "${FIXTURE}" && .github/scripts/detect-changed-benchmarks.sh benchmarks/M
 fi
 
 echo 'Split and normal folders, file coalescing, config inheritance, and manual targets passed.'
+
+
+printf '\n' >> "${FIXTURE}/benchmarks/workprecision_suite.jl"
+HELPER_BASE=$(git -C "${FIXTURE}" rev-parse HEAD)
+git -C "${FIXTURE}" add benchmarks/workprecision_suite.jl
+git -C "${FIXTURE}" commit -qm "Update shared workprecision_suite helper"
+HELPER_OUT="${TEST_ROOT}/helper-github-output"
+(
+    cd "${FIXTURE}"
+    GITHUB_EVENT_NAME=push PUSH_BASE_SHA="${HELPER_BASE}" \
+        GITHUB_OUTPUT="${HELPER_OUT}" \
+        .github/scripts/detect-changed-benchmarks.sh
+)
+HELPER_TARGETS=$(sed -n 's/^matrix=//p' "${HELPER_OUT}" \
+    | grep -o '"target":"[^"]*"' \
+    | cut -d'"' -f4 \
+    | sort || true)
+EXPECTED_HELPER=$'benchmarks/NonStiffODE/LotkaVolterra_wpd.jmd\nbenchmarks/NonStiffODE/Pleiades_wpd.jmd'
+if [[ "${HELPER_TARGETS}" != "${EXPECTED_HELPER}" ]]; then
+    printf 'Expected helper consumers, got:\n%s\n' "${HELPER_TARGETS}" >&2
+    exit 1
+fi
+echo "Shared workprecision_suite.jl consumer expansion passed."

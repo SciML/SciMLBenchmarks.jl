@@ -5,7 +5,9 @@ author: Chris Rackauckas
 
 ## Lotka-Volterra
 
-The purpose of this problem is to test the performance on easy problems. Since it's periodic, the error is naturally low, and so most of the difference will come down to startup times and, when measuring the interpolations, the algorithm choices.
+The purpose of this problem is to test performance on an easy periodic system.
+Because the error stays low, overhead differences come down to startup costs,
+static array specialization, and (for dense error) interpolation quality.
 
 ```julia
 using OrdinaryDiffEq, ParameterizedFunctions, ODEInterfaceDiffEq, LSODA,
@@ -26,193 +28,72 @@ abstols = 1.0 ./ 10.0 .^ (6:13)
 reltols = 1.0 ./ 10.0 .^ (3:10);
 sol = solve(prob, Vern7(), abstol = 1/10^14, reltol = 1/10^14)
 sol2 = solve(probstatic, Vern7(), abstol = 1/10^14, reltol = 1/10^14)
+sol_endpoint = solve(prob, Vern7(), abstol = 1/10^14, reltol = 1/10^14,
+    save_everystep = false, dense = false)
+sol2_endpoint = solve(probstatic, Vern7(), abstol = 1/10^14, reltol = 1/10^14,
+    save_everystep = false, dense = false)
 probs = [prob, probstatic]
-test_sol = [sol, sol2];
+test_sol_dense = [sol, sol2]
+test_sol = [sol_endpoint, sol2_endpoint];
 using Plots;
 gr()
+include(joinpath(@__DIR__, "..", "workprecision_suite.jl"))
+
+const LOTKA_VOLTERRA_ERROR_FLOOR = 1.0e-14
 ```
 
 ```julia
 plot(sol)
 ```
 
-### Low Order
+## Endpoint Error Suite
+
+The canonical `nonstiff_ode_setups` suite benchmarks explicit Runge-Kutta,
+static-array, SIMD, Adams-Bashforth-Moulton, extrapolation, `IRKGL16`, and
+external wrappers in one run and slices the results via `DiffEqDevTools.autoplot`.
 
 ```julia
-setups = [Dict(:alg=>DP5())
-          #Dict(:alg=>ode45()) # fail
-          Dict(:alg=>dopri5())
-          Dict(:alg=>Tsit5())
-          Dict(:alg=>Vern6())
-          Dict(:alg=>IRKGL16(simd = false))
-          Dict(:alg=>IRKGL16(simd = true))
-          Dict(:alg=>Tsit5(), :prob_choice => 2)
-          Dict(:alg=>Vern6(), :prob_choice => 2)
-          Dict(:alg=>MER5v2(), :prob_choice => 2)
-          Dict(:alg=>MER6v2(), :prob_choice => 2)
-          Dict(:alg=>RK6v4(), :prob_choice => 2)]
-wp = WorkPrecisionSet(probs, abstols, reltols, setups; appxsol = test_sol,
-    save_everystep = false, verbose = SciMLLogging.None(), maxiters = 10000, numruns = 100)
-plot(wp)
-```
-
-Here we see the OrdinaryDiffEq.jl algorithms once again far in the lead.
-
-### Interpolation Error
-
-Since the problem is periodic, the real measure of error is the error throughout the solution.
-
-```julia
-setups = [Dict(:alg=>DP5())
-          #Dict(:alg=>ode45())
-          Dict(:alg=>Tsit5())
-          Dict(:alg=>Vern6())
-          Dict(:alg=>IRKGL16(simd = false))
-          Dict(:alg=>IRKGL16(simd = true))
-          Dict(:alg=>Tsit5(), :prob_choice => 2)
-          Dict(:alg=>Vern6(), :prob_choice => 2)]
+setups = nonstiff_ode_setups(@__MODULE__; static_prob_choice = 2, include_simd = true)
 wp = WorkPrecisionSet(
-    probs, abstols, reltols, setups; appxsol = test_sol, maxiters = 10000,
-    error_estimate = :L2, dense_errors = true, verbose = SciMLLogging.None(), numruns = 100)
-plot(wp)
+    probs, abstols, reltols, setups;
+    appxsol = test_sol, error_estimates = [:final],
+    save_everystep = false, verbose = SciMLLogging.None(),
+    maxiters = 10000, numruns = 100,
+)
+render_workprecision_suite(
+    wp, LOTKA_VOLTERRA_ERROR_FLOOR;
+    plot_fn = (s; kwargs...) -> display(plot(s; kwargs...)),
+)
 ```
 
-Here we see the power of algorithm-specific interpolations: the OrdinaryDiffEq.jl methods reach $L^2$ errors below $10^{-10}$ throughout the solution, while `IRKGL16` stays at errors many orders of magnitude larger at every tolerance. The pinned IRKGaussLegendre v1.0.4 builds its solution without an interpolant, so `sol(t)` falls back to a linear interpolation between its accepted steps, and since a 16th-order method resolves this problem in a few dozen steps, the dense error sits at about $10^{-1}$ however small the endpoint error gets. Dense output for `IRKGL16` is being added upstream in [IRKGaussLegendre.jl#150](https://github.com/SciML/IRKGaussLegendre.jl/pull/150).
+## Dense Interpolation Suite
 
-## Higher Order
-
-```julia
-setups = [Dict(:alg=>DP8())
-          Dict(:alg=>dop853())
-          #Dict(:alg=>ode78()) # fails
-          Dict(:alg=>Vern6())
-          Dict(:alg=>Vern7())
-          Dict(:alg=>Vern8())
-          Dict(:alg=>Vern9())
-          Dict(:alg=>IRKGL16(simd = false))
-          Dict(:alg=>IRKGL16(simd = true))
-          Dict(:alg=>Vern6(), :prob_choice => 2)
-          Dict(:alg=>Vern7(), :prob_choice => 2)
-          Dict(:alg=>Vern8(), :prob_choice => 2)
-          Dict(:alg=>Vern9(), :prob_choice => 2)]
-wp = WorkPrecisionSet(probs, abstols, reltols, setups; appxsol = test_sol,
-    save_everystep = false, verbose = SciMLLogging.None(), maxiters = 1000, numruns = 100)
-plot(wp)
-```
+Since the problem is periodic, continuous $L^2$ error throughout the trajectory
+tests the quality of each method's dense interpolant. `IRKGL16` suffers when
+measuring interpolations because the pinned IRKGaussLegendre release falls back
+to linear interpolation between steps, whereas the Verner and Runge-Kutta
+methods retain high-order interpolants. Dense output for `IRKGL16` is being
+added upstream in [IRKGaussLegendre.jl#150](https://github.com/SciML/IRKGaussLegendre.jl/pull/150).
 
 ```julia
-setups = [Dict(:alg=>odex())
-          Dict(:alg=>ddeabm())
-          Dict(:alg=>Vern6())
-          Dict(:alg=>Vern7())
-          Dict(:alg=>Vern8())
-          Dict(:alg=>Vern9())
-          Dict(:alg=>IRKGL16(simd = false))
-          Dict(:alg=>IRKGL16(simd = true))
-          Dict(:alg=>Vern6(), :prob_choice => 2)
-          Dict(:alg=>Vern7(), :prob_choice => 2)
-          Dict(:alg=>Vern8(), :prob_choice => 2)
-          Dict(:alg=>Vern9(), :prob_choice => 2)
-          Dict(:alg=>CVODE_Adams())
-          Dict(:alg=>lsoda())
-          Dict(:alg=>ARKODE(Sundials.Explicit(), order = 6))]
-wp = WorkPrecisionSet(probs, abstols, reltols, setups; appxsol = test_sol,
-    save_everystep = false, verbose = SciMLLogging.None(), maxiters = 1000, numruns = 100)
-plot(wp)
-```
-
-Again we look at interpolations:
-
-```julia
-setups = [Dict(:alg=>DP8())
-          #Dict(:alg=>ode78())
-          Dict(:alg=>Vern6())
-          Dict(:alg=>Vern7())
-          Dict(:alg=>Vern8())
-          Dict(:alg=>Vern9())
-          Dict(:alg=>IRKGL16(simd = false))
-          Dict(:alg=>IRKGL16(simd = true))
-          Dict(:alg=>Vern6(), :prob_choice => 2)
-          Dict(:alg=>Vern7(), :prob_choice => 2)
-          Dict(:alg=>Vern8(), :prob_choice => 2)
-          Dict(:alg=>Vern9(), :prob_choice => 2)]
-wp = WorkPrecisionSet(probs, abstols, reltols, setups; appxsol = test_sol, dense = true,
-    maxiters = 1000, error_estimate = :L2, verbose = SciMLLogging.None(), numruns = 100)
-plot(wp)
-```
-
-Again, `IRKGL16` suffers when measuring the interpolations because its `sol(t)` is only a linear interpolation between steps, while the Verner methods, which have algorithm-specific interpolations of matching order, keep their accuracy between the timesteps.
-
-## Comparison with Non-RK methods
-
-Now let's test Tsit5 and Vern9 against parallel extrapolation methods and an
-Adams-Bashforth-Moulton:
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (8:13)
-reltols = 1.0 ./ 10.0 .^ (8:13)
-setups = [Dict(:alg=>Tsit5())
-          Dict(:alg=>Vern9())
-          Dict(:alg=>VCABM())
-          Dict(:alg=>IRKGL16(simd = false))
-          Dict(:alg=>IRKGL16(simd = true))
-          Dict(:alg=>Vern9(), :prob_choice => 2)
-          Dict(:alg=>VCABM(), :prob_choice => 2)
-          Dict(:alg=>AitkenNeville(min_order = 1, max_order = 9, init_order = 4, threading = true))
-          Dict(:alg=>ExtrapolationMidpointDeuflhard(
-              min_order = 1, max_order = 9, init_order = 4, threading = true))
-          Dict(:alg=>ExtrapolationMidpointHairerWanner(
-              min_order = 2, max_order = 11, init_order = 4, threading = true))]
-solnames = ["Tsit5", "Vern9", "VCABM", "IRKGL16", "IRKGL16 SIMD",
-    "Vern9 Static", "VCABM Static",
-    "AitkenNeville", "Midpoint Deuflhard", "Midpoint Hairer Wanner"]
-wp = WorkPrecisionSet(
-    probs, abstols, reltols, setups; appxsol = test_sol, names = solnames,
-    save_everystep = false, verbose = SciMLLogging.None(), numruns = 100)
-plot(wp)
-```
-
-```julia
-setups = [Dict(:alg=>ExtrapolationMidpointDeuflhard(
-              min_order = 1, max_order = 9, init_order = 9, threading = false))
-          Dict(:alg=>ExtrapolationMidpointHairerWanner(
-              min_order = 2, max_order = 11, init_order = 4, threading = false))
-          Dict(:alg=>ExtrapolationMidpointHairerWanner(
-              min_order = 2, max_order = 11, init_order = 4, threading = true))
-          Dict(:alg=>ExtrapolationMidpointHairerWanner(
-              min_order = 2, max_order = 11, init_order = 4,
-              sequence = :romberg, threading = true))
-          Dict(:alg=>ExtrapolationMidpointHairerWanner(
-              min_order = 2, max_order = 11, init_order = 4,
-              sequence = :bulirsch, threading = true))]
-solnames = ["Deuflhard", "No threads", "standard", "Romberg", "Bulirsch"]
-wp = WorkPrecisionSet(
-    probs, abstols, reltols, setups; appxsol = test_sol, names = solnames,
-    save_everystep = false, verbose = SciMLLogging.None(), numruns = 100)
-plot(wp)
-```
-
-```julia
-setups = [Dict(:alg=>ExtrapolationMidpointHairerWanner(
-              min_order = 2, max_order = 11, init_order = 10, threading = true))
-          Dict(:alg=>ExtrapolationMidpointHairerWanner(
-              min_order = 2, max_order = 11, init_order = 4, threading = true))
-          Dict(:alg=>ExtrapolationMidpointHairerWanner(
-              min_order = 5, max_order = 11, init_order = 10, threading = true))
-          Dict(:alg=>ExtrapolationMidpointHairerWanner(
-              min_order = 2, max_order = 15, init_order = 10, threading = true))
-          Dict(:alg=>ExtrapolationMidpointHairerWanner(
-              min_order = 5, max_order = 7, init_order = 6, threading = true))]
-solnames = ["1", "2", "3", "4", "5"]
-wp = WorkPrecisionSet(
-    probs, abstols, reltols, setups; appxsol = test_sol, names = solnames,
-    save_everystep = false, verbose = SciMLLogging.None(), numruns = 100)
-plot(wp)
+dense_setups = nonstiff_ode_setups(@__MODULE__; dense = true, static_prob_choice = 2)
+wp_dense = WorkPrecisionSet(
+    probs, abstols, reltols, dense_setups;
+    appxsol = test_sol_dense, error_estimates = [:final, :l2, :L2],
+    error_estimate = :L2, dense = true, verbose = SciMLLogging.None(),
+    maxiters = 10000, numruns = 100,
+)
+render_workprecision_suite(
+    wp_dense, LOTKA_VOLTERRA_ERROR_FLOOR;
+    plot_fn = (s; kwargs...) -> display(plot(s; kwargs...)),
+)
 ```
 
 ## Conclusion
 
-The OrdinaryDiffEq.jl explicit Runge-Kutta methods are quicker than `dopri5`, `dop853` and `IRKGL16` at every tolerance, and the gap in accuracy is largest when the interpolations are involved. ODE.jl is not part of this benchmark's environment; its setups are left commented out for reference.
+The OrdinaryDiffEq.jl explicit Runge-Kutta methods (especially with `StaticArrays`
+for small systems) outperform `dopri5`, `dop853`, and `IRKGL16` across tolerances,
+and the gap is largest when measuring dense interpolation accuracy.
 
 ```julia, echo = false
 using SciMLBenchmarks
