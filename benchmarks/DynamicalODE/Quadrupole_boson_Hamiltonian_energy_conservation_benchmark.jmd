@@ -81,10 +81,11 @@ function g(resid, u, p)
 end
 
 function g_jacobian(J, u, p)
-    J[1, 1] = u[1]
-    J[1, 2] = u[2]
-    J[1, 3] = u[3]
-    J[1, 4] = u[4]
+    J[1, 1] = A * u[1]
+    J[1, 2] = A * u[2]
+    J[1, 3] = A * u[3] + 3 * B / sqrt(2) * (u[4]^2 - u[3]^2) +
+              D * u[3] * (u[3]^2 + u[4]^2)
+    J[1, 4] = u[4] * (A + 3 * sqrt(2) * B * u[3] + D * (u[3]^2 + u[4]^2))
     J[2:4, :] .= 0
 end
 
@@ -121,7 +122,7 @@ function compare(mode = :inplace, all = true, plt = nothing; tmax = 1e2)
     # in the previous published run. See CI run 30654781033.
     nsave = clamp(Int(round(tmax)) + 1, 101, 1001)
     saveat = range(0.0, tmax; length = nsave)
-    common = (; dense = false, saveat)
+    common = (; dense = false, saveat, tstops = saveat)
 
     GC.gc()
     (mode == :inplace && all) &&
@@ -142,6 +143,12 @@ function compare(mode = :inplace, all = true, plt = nothing; tmax = 1e2)
     (mode == :inplace && all) &&
         @time sol7 = solve(prob_taylor, ExplicitTaylor(order = Val(8)),
             abstol = 1e-14, reltol = 1e-14; common...)
+
+    sols = (mode == :inplace && all) ? (sol1, sol2, sol3, sol4, sol5, sol6, sol7) :
+           (sol2, sol3, sol4, sol5)
+    for sol in sols
+        @assert SciMLBase.successful_retcode(sol) && sol.t[end] == tmax
+    end
 
     (mode == :inplace && all) && println("Vern9 + ManifoldProjection max energy error:\t" *
             "$(maximum(abs_energy_err(sol1)))\tin\t$(length(sol1.u))\tsteps.")
@@ -200,7 +207,7 @@ compare(tmax = 1e3)
 compare(:inplace, false; tmax = 1e4)
 ```
 
-As we can see from the above results, manifold projection keeps the maximum energy error at the same low level as the simulation time increases, and the very high order Taylor method also reaches a very low energy error. In comparison with the Hénon-Heiles system, where the maximum energy errors were around $10^{-16}$–$10^{-13}$, the energy error for the other integration methods increased significantly as the Hamiltonian got more complex (to around $10^{-12}$–$10^{-9}$, and around $10^{-3}$ for `DPRKN12`).
+As we can see from the above results, manifold projection keeps the maximum energy error at the same low level as the simulation time increases, and the very high order Taylor method also reaches a very low energy error. In comparison with the Hénon-Heiles system, where the maximum energy errors were around $10^{-16}$–$10^{-13}$, the energy error for the other integration methods increased significantly as the Hamiltonian got more complex (to around $10^{-12}$–$10^{-9}$). As in the Hénon-Heiles notebook, the energy is measured at the `saveat` points, which are also passed as `tstops` so that every sample is an accepted step.
 
 We will now compare the in place with the out of place versions. In the plots below we will use a dashed line for the out of place versions.
 
@@ -231,7 +238,7 @@ in_vs_out(tmax = 1e3)
 ```
 
 As we see from the `StaticArrays`-only comparisons above, the out of place versions use much less memory (the out of place timings in the first summary are dominated by compilation). In the latest run the out of place `Vern9` is about 9x faster than the in place one and `DPRKN12` about 2x, while the symplectic methods are only slightly faster; the speedups are similar at `tmax = 1e2` and `tmax = 1e3`.
-As in the Hénon-Heiles case, if the simulation time is increased, the energy error of the symplectic methods is less noticeable compared to the rest of the methods: at `tmax = 1e4`, `KahanLi8` has a lower maximum energy error than `Vern9`, and `DPRKN12` has by far the largest energy error at every `tmax`.
+As in the Hénon-Heiles case, if the simulation time is increased, the energy error of the symplectic methods is less noticeable compared to the rest of the methods: at `tmax = 1e4`, `KahanLi8` and `DPRKN12` have a lower maximum energy error than `Vern9`.
 
 ```julia, echo = false
 using SciMLBenchmarks

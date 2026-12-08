@@ -89,8 +89,8 @@ end
 function g_jacobian(J, u, p)
     J[1, 1] = u[1]
     J[1, 2] = u[2]
-    J[1, 3] = u[3]
-    J[1, 4] = u[4]
+    J[1, 3] = u[3] * (1 + 2u[4])
+    J[1, 4] = u[4] + u[3]^2 - u[4]^2
     J[2:4, :] .= 0
 end
 
@@ -126,7 +126,7 @@ function compare(mode = :inplace, all = true, plt = nothing; tmax = 1e2)
     # self-hosted runner for multi-day runs (see CI run 30654781033).
     nsave = clamp(Int(round(tmax)) + 1, 101, 1001)
     saveat = range(0.0, tmax; length = nsave)
-    common = (; dense = false, saveat)
+    common = (; dense = false, saveat, tstops = saveat)
 
     GC.gc()
     (mode == :inplace && all) &&
@@ -147,6 +147,12 @@ function compare(mode = :inplace, all = true, plt = nothing; tmax = 1e2)
     (mode == :inplace && all) &&
         @time sol7 = solve(prob_taylor, ExplicitTaylor(order = Val(8)),
             abstol = 1e-14, reltol = 1e-14; common...)
+
+    sols = (mode == :inplace && all) ? (sol1, sol2, sol3, sol4, sol5, sol6, sol7) :
+           (sol2, sol3, sol4, sol5)
+    for sol in sols
+        @assert SciMLBase.successful_retcode(sol) && sol.t[end] == tmax
+    end
 
     (mode == :inplace && all) && println("Vern9 + ManifoldProjection max energy error:\t" *
             "$(maximum(abs_energy_err(sol1)))\tin\t$(length(sol1.u))\tsteps.")
@@ -207,11 +213,11 @@ compare(:inplace, false; tmax = 1e4)
 ```
 
 We can see that as the simulation time increases, the energy error increases. For this particular example
-the maximum energy error of all the methods except `DPRKN12` is at the level of $10^{-16}$–$10^{-13}$,
-while `DPRKN12` stays around $10^{-5}$. For relatively short simulation times (`tmax = 1e2` and `1e3`),
-if a highly accurate solution is required, the symplectic methods are not recommended, as
-their maximum energy error is a few times larger than that of `Vern9`; at `tmax = 1e4`,
-`KahanLi8` has a lower maximum energy error than `Vern9`.
+the maximum energy error of all the methods is at the level of $10^{-16}$–$10^{-13}$.
+The energy is measured at the `saveat` points, which are also passed as `tstops` so that every
+sample is an accepted step rather than an interpolated value.
+If a highly accurate solution is required, the symplectic methods are not recommended, as
+their maximum energy error is larger than that of `Vern9` and `DPRKN12`.
 Another thing to notice is that the two versions of `Vern9` give identical maximum energy errors,
 since the energy error of `Vern9` stays below the `ftol` used by the projection.
 
