@@ -126,33 +126,29 @@ function compare(mode = :inplace, all = true, plt = nothing; tmax = 1e2)
     # self-hosted runner for multi-day runs (see CI run 30654781033).
     nsave = clamp(Int(round(tmax)) + 1, 101, 1001)
     saveat = range(0.0, tmax; length = nsave)
-    common = (; dense = false, saveat, tstops = saveat)
+    common = (; dense = false, saveat)
 
-    GC.gc()
-    (mode == :inplace && all) &&
-        @time sol1 = solve(prob, Vern9(), callback = cb, abstol = 1e-14, reltol = 1e-14;
-            common...)
-    GC.gc()
-    @time sol2 = solve(prob, KahanLi8(), dt = 1e-2, maxiters = 1e7; common...)
-    GC.gc()
-    @time sol3 = solve(prob, SofSpa10(), dt = 1e-2, maxiters = 1e7; common...)
-    GC.gc()
-    @time sol4 = solve(prob, Vern9(), abstol = 1e-14, reltol = 1e-14; common...)
-    GC.gc()
-    @time sol5 = solve(prob, DPRKN12(), abstol = 1e-14, reltol = 1e-14; common...)
-    GC.gc()
-    (mode == :inplace && all) &&
-        @time sol6 = solve(prob_linear, TaylorMethod(50), abstol = 1e-20; common...)
-    GC.gc()
-    (mode == :inplace && all) &&
-        @time sol7 = solve(prob_taylor, ExplicitTaylor(order = Val(8)),
-            abstol = 1e-14, reltol = 1e-14; common...)
-
-    sols = (mode == :inplace && all) ? (sol1, sol2, sol3, sol4, sol5, sol6, sol7) :
-           (sol2, sol3, sol4, sol5)
-    for sol in sols
+    # Energy is read from an untimed rerun whose saved points are accepted steps.
+    function timed_solve(p, alg; kw...)
+        GC.gc()
+        @time sol = solve(p, alg; common..., kw...)
         @assert SciMLBase.successful_retcode(sol) && sol.t[end] == tmax
+        sol = solve(p, alg; common..., tstops = saveat, kw...)
+        @assert SciMLBase.successful_retcode(sol) && sol.t[end] == tmax
+        return sol
     end
+
+    (mode == :inplace && all) &&
+        (sol1 = timed_solve(prob, Vern9(), callback = cb, abstol = 1e-14, reltol = 1e-14))
+    sol2 = timed_solve(prob, KahanLi8(), dt = 1e-2, maxiters = 1e7)
+    sol3 = timed_solve(prob, SofSpa10(), dt = 1e-2, maxiters = 1e7)
+    sol4 = timed_solve(prob, Vern9(), abstol = 1e-14, reltol = 1e-14)
+    sol5 = timed_solve(prob, DPRKN12(), abstol = 1e-14, reltol = 1e-14)
+    (mode == :inplace && all) &&
+        (sol6 = timed_solve(prob_linear, TaylorMethod(50), abstol = 1e-20))
+    (mode == :inplace && all) &&
+        (sol7 = timed_solve(prob_taylor, ExplicitTaylor(order = Val(8)),
+            abstol = 1e-14, reltol = 1e-14))
 
     (mode == :inplace && all) && println("Vern9 + ManifoldProjection max energy error:\t" *
             "$(maximum(abs_energy_err(sol1)))\tin\t$(length(sol1.u))\tsteps.")
@@ -253,8 +249,8 @@ in_vs_out(tmax = 1e3)
 
 As we see from the `StaticArrays`-only comparisons above, the out of place versions are faster and use much less memory
 (the out of place timings in the first summary are dominated by compilation).
-In the latest run the speedup is about 2x for most methods and 10x or more for `Vern9`, and it is
-larger at `tmax = 1e3` than at `tmax = 1e2`.
+In the latest run the speedup is about 2x for `DPRKN12`, about 3x for the symplectic methods and
+about 5x for `Vern9`, and it is similar at `tmax = 1e2` and `tmax = 1e3`.
 
 The benchmarks were performed on a machine with
 
