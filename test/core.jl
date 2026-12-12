@@ -93,6 +93,46 @@ end
     end
 end
 
+module MultiLanguageSVG
+    include(joinpath(dirname(@__DIR__), "benchmarks", "MultiLanguage", "work_precision_svg.jl"))
+end
+
+@testset "MultiLanguage work-precision SVG" begin
+    curve(name, errors, times) =
+        (; name, error_estimate = :final, errors = (; final = errors), times)
+    wp = (;
+        error_estimate = :final,
+        wps = [
+            curve("A & <B>", [1.0e-4, 1.0e-3, 1.0e-2], [1.0e-1, 1.0e-2, 1.0e-3]),
+            curve("gap", [1.0e-4, 1.0e-3, NaN, 1.0e-2], [1.0e-2, 1.0e-2, NaN, 1.0e-2]),
+            curve("zero error", [0.0, 1.0e-3], [1.0e-2, 1.0e-2]),
+        ],
+    )
+    svg = repr(
+        MIME("image/svg+xml"),
+        MultiLanguageSVG.WorkPrecisionSVG(wp; title = "Test", colors = [:Red, :Blue, :Purple])
+    )
+    @test startswith(svg, "<svg ") && endswith(svg, "</svg>")
+    for label in ("A &amp; &lt;B&gt;", "gap", "zero error")
+        @test occursin("<title>$label</title>", svg)
+        @test occursin(">$label</text>", svg)
+    end
+
+    curves = [m[:d] for m in eachmatch(r"<path d=\"(?<d>[^\"]*)\" fill=\"none\" stroke=\"[A-Z]", svg)]
+    @test length(curves) == 3
+    coordinates(d) = [parse.(Float64, split(p, ",")) for p in split(d, r"[ML]"; keepempty = false)]
+    decades = coordinates(curves[1])
+    @test length(decades) == 3
+    @test decades[2] - decades[1] ≈ decades[3] - decades[2]
+    @test decades[1][1] < decades[2][1] && decades[1][2] < decades[2][2]
+    @test count(==('M'), curves[2]) == 2
+    @test coordinates(curves[3]) == [coordinates(curves[2])[2]]
+
+    @test_throws DimensionMismatch MultiLanguageSVG.WorkPrecisionSVG(
+        wp; title = "Test", colors = [:Red]
+    )
+end
+
 @testset "ModelingToolkit benchmark imports are declared" begin
     folder = joinpath(dirname(@__DIR__), "benchmarks", "ModelingToolkit")
     project = read(joinpath(folder, "Project.toml"), String)
