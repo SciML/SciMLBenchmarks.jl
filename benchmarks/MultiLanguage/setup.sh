@@ -12,13 +12,15 @@ fi
 setup_dir="$(cd "${setup_dir}" && pwd)"
 mkdir -p "${setup_dir}/tmp"
 
-# Conda and the interpreter bridges write configuration into their package trees.
-export JULIA_DEPOT_PATH="${setup_dir}/depot:"
+inherited_depots="$(julia --startup-file=no -e 'print(join(DEPOT_PATH, Sys.iswindows() ? ";" : ":"))')"
+private_depot="${setup_dir}/depot"
+depot_separator=:
 export CONDA_JL_HOME="${CONDA_JL_HOME:-${setup_dir}/conda}"
 installer_tmp="${setup_dir}/tmp"
 case "$(uname -s)" in
     MSYS*|MINGW*|CYGWIN*)
-        JULIA_DEPOT_PATH="$(cygpath -aw "${setup_dir}/depot");"
+        private_depot="$(cygpath -aw "${private_depot}")"
+        depot_separator=';'
         # Miniforge's silent installer expects a native Windows path for /D.
         CONDA_JL_HOME="$(cygpath -aw "${CONDA_JL_HOME}")"
         installer_tmp="$(cygpath -aw "${installer_tmp}")"
@@ -28,13 +30,24 @@ case "$(uname -s)" in
         export PATH="${CONDA_JL_HOME}/bin:${PATH}"
         ;;
 esac
+export JULIA_DEPOT_PATH="${private_depot}${inherited_depots:+${depot_separator}${inherited_depots}}"
 export PYTHON=""
 export JULIA_PKG_PRECOMPILE_AUTO=0
 
 TMPDIR="${installer_tmp}" TMP="${installer_tmp}" TEMP="${installer_tmp}" \
     R_HOME="_" julia --project="${bench_dir}" -e '
     using Pkg
-    Pkg.instantiate()
+    Pkg.instantiate(; allow_build = false)
+    # Keep package build writes out of inherited depot caches.
+    for package in values(Pkg.dependencies())
+        package.tree_hash === nothing && continue
+        source = package.source
+        isfile(joinpath(source, "deps", "build.jl")) || continue
+        destination = joinpath(first(DEPOT_PATH), "packages", package.name, basename(source))
+        source == destination && continue
+        mkpath(dirname(destination))
+        cp(realpath(source), destination)
+    end
     Pkg.build("Conda")
     using Conda
     Conda.add(["scipy", "r-desolve"]; channel = "conda-forge", satisfied_skip_solve = true)
@@ -56,7 +69,7 @@ if [[ -f "${CONDA_JL_HOME}/lib/libstdc++.so.6" ]]; then
     export LD_LIBRARY_PATH="${setup_dir}/preload${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
     export LD_PRELOAD="libstdc++.so.6${LD_PRELOAD:+:${LD_PRELOAD}}"
 fi
-julia --project="${bench_dir}" -e 'using Pkg; Pkg.build(["PyCall", "RCall"])'
+julia --project="${bench_dir}" -e 'using Pkg; Pkg.build()'
 
 if [[ -n "${BENCHMARK_ENV_FILE:-}" ]]; then
     printf 'export %s=%q\n' \
