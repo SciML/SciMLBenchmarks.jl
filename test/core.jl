@@ -2,6 +2,7 @@ using SciMLBenchmarks
 using Test
 
 include("footer_legacy.jl")
+include("workprecision_suite.jl")
 
 @testset "documentation workflow consistency" begin
     repository_root = dirname(@__DIR__)
