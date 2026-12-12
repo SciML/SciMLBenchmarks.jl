@@ -363,35 +363,32 @@ first_lbfgs = [first(v) for v in HYBRID_LOCAL_START if !isempty(v)]
 ## Plots
 
 ```julia
-const MARKERS = [
-    :circle, :rect, :utriangle, :diamond, :dtriangle, :pentagon, :cross,
-    :xcross, :star4, :star5, :hexagon, :star6, :ltriangle, :rtriangle,
-]
-const LINESTYLES = [:solid, :dash, :dot, :dashdot, (:dot, :dense)]
-const COLORS = Makie.to_colormap(:tab20)[[1:2:20; 2:2:20]]   # 20 distinct colours, strong ones first
-const HIGHLIGHT = "HybridPSO_LBFGS"                          # drawn thick and black
-const STYLE = Dict(
-    l => l == HIGHLIGHT ? (:circle, :solid, :black) :
-        (MARKERS[mod1(i, end)], LINESTYLES[mod1(i, end)], COLORS[mod1(i, end)])
-        for (i, l) in enumerate(LABELS)
+set_theme!(
+    fontsize = 16,
+    Axis = (topspinevisible = false, rightspinevisible = false, xgridvisible = false, ygridcolor = (:black, 0.08)),
+    Legend = (framevisible = false,),
 )
+# Colour follows the optimizer in every plot: HybridPSO_LBFGS black, the next three by problems
+# solved within TIME_BUDGET in colour, the rest grey.
+const HIGHLIGHT = "HybridPSO_LBFGS"
+const RANKED = sort(LABELS; by = l -> count(isfinite, tts[l]), rev = true)
+const RUNNERS_UP = first(filter(!=(HIGHLIGHT), RANKED), 3)
+const GREY = (:gray, 0.5)
+const COLORS = Dict([HIGHLIGHT; RUNNERS_UP] .=> ["black", "#257de0", "#f47230", "#00b894"])
+color(l) = get(COLORS, l, GREY)
 
-# xs, ys: Dict label => vector. Legend ordered by each curve's final y value.
-function plot_curves(xs, ys; xlabel, ylabel, xlims = (nothing, nothing), ylims = (0, 1), best_is_high = true)
-    order = sort(collect(keys(ys)); by = l -> ys[l][end], rev = best_is_high)
-    fig = Figure(size = (1100, 450))
+# xs, ys: Dict label => vector. overlay!(ax) may draw more and return [plot => legend label].
+function plot_curves(overlay!, xs, ys; xlabel, ylabel, xlims = (nothing, nothing), ylims = (0, 1))
+    fig = Figure(size = (1000, 480))
     ax = Axis(fig[1, 1]; xscale = log10, xlabel, ylabel, limits = (xlims..., ylims...))
-    for l in order
-        marker, linestyle, color = STYLE[l]
-        hl = l == HIGHLIGHT
-        scatterlines!(
-            ax, xs[l], ys[l]; label = l, marker, linestyle, color,
-            linewidth = hl ? 4 : 1.5, markersize = hl ? 9 : 5
-        )
-    end
-    Legend(fig[1, 2], ax; framevisible = false)
+    others = [lines!(ax, xs[l], ys[l]; color = GREY, linewidth = 1) for l in keys(ys) if !haskey(COLORS, l)]
+    shown = filter(in(keys(ys)), [HIGHLIGHT; RUNNERS_UP])
+    handles = Dict(l => lines!(ax, xs[l], ys[l]; color = color(l), linewidth = l == HIGHLIGHT ? 3.5 : 2) for l in reverse(shown))
+    entries = [[handles[l] => l for l in shown]; overlay!(ax); [first(others) => "$(length(others)) other optimizers"]]
+    Legend(fig[1, 2], first.(entries), last.(entries))
     return fig
 end
+plot_curves(xs, ys; kw...) = plot_curves(_ -> [], xs, ys; kw...)
 ```
 
 ### Success rate vs. iterations
@@ -430,9 +427,9 @@ For a time T (x), the fraction of (function, trial) runs that had already reache
 target by T seconds (y). Every optimizer ran, with restarts, for the full `TIME_BUDGET` on
 every problem it did not solve, so the axis ends at the budget and the right edge is a
 like-for-like comparison. This is where the GPU gets credit for cheap evaluations.
-`HybridPSO_LBFGS` is the thick black line. The shading under it splits its solved runs by the
-phase that reached the target: grey for the swarm, red for L-BFGS. The red dashed line is the
-median time at which a run's first L-BFGS phase starts.
+`HybridPSO_LBFGS` is the thick black line; the dashed black line counts only problems its swarm
+phase solved, so the gap between the two is what L-BFGS added. The dotted line is the median
+time at which a trial's first L-BFGS phase starts.
 
 ```julia
 finite = filter(isfinite, reduce(vcat, values(tts); init = Float64[]))
@@ -440,24 +437,17 @@ tmin = isempty(finite) ? 1.0e-3 : max(minimum(finite), 1.0e-6) / 2  # log axis n
 thresholds = 10 .^ range(log10(tmin), log10(TIME_BUDGET), length = 50)
 cdf(times) = [count(<=(T), times) / length(times) for T in thresholds]
 
-fig = plot_curves(
+n_trials = length(get(tts, HIGHLIGHT, [0]))
+plot_curves(
     Dict(l => thresholds for l in LABELS),
     Dict(l => cdf(tts[l]) for l in LABELS);
     xlabel = "Wall time (s)", ylabel = "Success rate"
-)
-if haskey(tts, HIGHLIGHT) && !isempty(first_lbfgs)
-    ax = fig.content[1]
-    n = length(tts[HIGHLIGHT])
-    by_swarm = [count(<=(T), HYBRID_HIT_TIMES[:swarm]) / n for T in thresholds]
-    marks = [
-        band!(ax, thresholds, zero(by_swarm), by_swarm; color = (:gray, 0.35)),
-        band!(ax, thresholds, by_swarm, cdf(tts[HIGHLIGHT]); color = (:red, 0.25)),
-        vlines!(ax, median(first_lbfgs); color = :red, linestyle = :dash, linewidth = 2),
-    ]
-    labels = ["HybridPSO: solved by the swarm", "HybridPSO: solved by L-BFGS", "HybridPSO: first L-BFGS phase starts (median)"]
-    axislegend(ax, marks, labels; position = :lt)
+) do ax
+    isempty(first_lbfgs) && return []
+    swarm = lines!(ax, thresholds, [count(<=(T), HYBRID_HIT_TIMES[:swarm]) / n_trials for T in thresholds]; color = :black, linestyle = :dash, linewidth = 2)
+    start = vlines!(ax, median(first_lbfgs); color = :black, linestyle = :dot, linewidth = 1)
+    return [swarm => "$HIGHLIGHT, swarm phase only", start => "First L-BFGS phase starts (median)"]
 end
-fig
 ```
 
 ### Success rate per function
@@ -473,7 +463,13 @@ ax = Axis(
     fig[1, 1]; xticks = (1:length(TEST_FUNCTIONS), string.(TEST_FUNCTIONS)),
     yticks = (1:length(LABELS), LABELS[order]), xticklabelrotation = π / 4
 )
-hm = heatmap!(ax, M[:, order]; colormap = :RdYlGn, colorrange = (0, 1))
+hm = heatmap!(ax, M[:, order]; colormap = :Blues, colorrange = (0, 1))
+text!(
+    ax, [(i, j) for i in axes(M, 1) for j in axes(M, 2)];
+    text = [@sprintf("%.1f", M[i, order[j]]) for i in axes(M, 1) for j in axes(M, 2)],
+    color = [M[i, order[j]] > 0.6 ? :white : :black for i in axes(M, 1) for j in axes(M, 2)],
+    align = (:center, :center), fontsize = 11
+)
 Colorbar(fig[1, 2], hm; label = "Success rate")
 fig
 ```
@@ -487,7 +483,7 @@ plot_curves(
     Dict(l => Float64.(RUN_LENGTH) for l in LABELS),
     Dict(l => results[l].distance_to_minimizer for l in LABELS);
     xlabel = "Iterations", ylabel = "Mean distance to minimizer",
-    xlims = (1, maximum(RUN_LENGTH)), ylims = (0, 5), best_is_high = false
+    xlims = (1, maximum(RUN_LENGTH)), ylims = (0, 5)
 )
 ```
 
@@ -499,14 +495,18 @@ with the wall-clock plot, which shows how often it solves one at all.
 
 ```julia
 med(l) = (v = filter(isfinite, tts[l]); isempty(v) ? NaN : median(v))
-rt = [med(l) for l in LABELS]
-rt ./= med("NelderMead")
-fig = Figure(size = (1050, 520))
+rt = Dict(l => med(l) / med("NelderMead") for l in LABELS)
+order = sort(filter(l -> isfinite(rt[l]), LABELS); by = l -> rt[l])
+fig = Figure(size = (900, 560))
 ax = Axis(
-    fig[1, 1]; yscale = log10, ylabel = "Median time to success relative to Nelder-Mead",
-    xticks = (1:length(LABELS), LABELS), xticklabelrotation = π / 4
+    fig[1, 1]; xscale = log10, xlabel = "Median time to success relative to Nelder-Mead",
+    yticks = (1:length(order), order), yreversed = true, xgridvisible = true, ygridvisible = false,
+    xautolimitmargin = (0, 0.12)
 )
-barplot!(ax, 1:length(LABELS), rt)
+barplot!(
+    ax, 1:length(order), [rt[l] for l in order]; direction = :x, fillto = 0.1,
+    color = [color(l) for l in order], bar_labels = :y, label_formatter = x -> @sprintf("%.3g×", x)
+)
 fig
 ```
 
