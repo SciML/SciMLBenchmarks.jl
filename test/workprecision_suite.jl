@@ -36,10 +36,10 @@ module MockSolverEnv
         _::Int
     end
     struct ExtrapolationMidpointDeuflhard
-        _::Int
+        options::NamedTuple
     end
     struct ExtrapolationMidpointHairerWanner
-        _::Int
+        options::NamedTuple
     end
     struct IRKGL16
         _::Int
@@ -88,8 +88,12 @@ module MockSolverEnv
     Vern9(; kwargs...) = Vern9(0)
     VCABM(; kwargs...) = VCABM(0)
     AitkenNeville(; kwargs...) = AitkenNeville(0)
-    ExtrapolationMidpointDeuflhard(; kwargs...) = ExtrapolationMidpointDeuflhard(0)
-    ExtrapolationMidpointHairerWanner(; kwargs...) = ExtrapolationMidpointHairerWanner(0)
+    function ExtrapolationMidpointDeuflhard(; sequence = :harmonic, kwargs...)
+        return ExtrapolationMidpointDeuflhard((; kwargs..., sequence))
+    end
+    function ExtrapolationMidpointHairerWanner(; sequence = :harmonic, kwargs...)
+        return ExtrapolationMidpointHairerWanner((; kwargs..., sequence))
+    end
     IRKGL16(; kwargs...) = IRKGL16(0)
     MER5v2(; kwargs...) = MER5v2(0)
     MER6v2(; kwargs...) = MER6v2(0)
@@ -108,6 +112,60 @@ module MockSolverEnv
         _::Int
     end
     SDC(; kwargs...) = SDC(0)
+end
+
+@testset "extrapolation tuning configurations" begin
+    midpoint_solvers = (
+        MockSolverEnv.ExtrapolationMidpointDeuflhard,
+        MockSolverEnv.ExtrapolationMidpointHairerWanner,
+    )
+    expected = Set(
+        (
+            (midpoint_solvers[1], true, :harmonic, 1, 4, 9),
+            (midpoint_solvers[1], false, :harmonic, 1, 9, 9),
+            (midpoint_solvers[2], false, :harmonic, 2, 4, 11),
+            (midpoint_solvers[2], true, :harmonic, 2, 4, 11),
+            (midpoint_solvers[2], true, :romberg, 2, 4, 11),
+            (midpoint_solvers[2], true, :bulirsch, 2, 4, 11),
+            (midpoint_solvers[2], true, :harmonic, 2, 10, 11),
+            (midpoint_solvers[2], true, :harmonic, 5, 10, 11),
+            (midpoint_solvers[2], true, :harmonic, 2, 10, 15),
+            (midpoint_solvers[2], true, :harmonic, 5, 6, 7),
+        )
+    )
+    equal_tols = 1.0 ./ 10.0 .^ (8:13)
+    for tolerances in (nothing, (abstols = equal_tols, reltols = equal_tols))
+        setups = SuiteHelperTest.nonstiff_ode_setups(
+            MockSolverEnv; include_extrapolation_tuning = true, extrapolation_tolerances = tolerances,
+        )
+        tuning = filter(setup -> :extrapolation_tuning in setup[:tags], setups)
+        midpoint = filter(setup -> typeof(setup[:alg]) in midpoint_solvers, tuning)
+        configurations = map(midpoint) do setup
+            alg = setup[:alg]
+            options = alg.options
+            return (typeof(alg), options.threading, options.sequence, options.min_order, options.init_order, options.max_order)
+        end
+        @test length(configurations) == length(expected)
+        @test Set(configurations) == expected
+        @test allunique(setup[:name] for setup in tuning)
+        @test !haskey(only(setup for setup in setups if setup[:alg] isa MockSolverEnv.Tsit5), :abstols)
+        for setup in tuning, tolerance in (:abstols, :reltols)
+            @test get(setup, tolerance, nothing) == (tolerances === nothing ? nothing : equal_tols)
+        end
+    end
+end
+
+@testset "fixed-step order with a partial final step" begin
+    for (dts, accepted) in (([0.22, 0.11, 0.055], (5, 10, 19)), (prevfloat.([0.2, 0.1, 0.05]), (5, 10, 20)))
+        wp = (
+            name = "RK4", prob = (tspan = (0.0, 1.0),), times = ones(3),
+            errors = (final = dts .^ 4,), tags = [:adaptive], dts, N = 3,
+            stats = [(nf = 4n, nf2 = 0, naccept = n, nreject = 0) for n in accepted],
+        )
+        table = SuiteHelperTest.work_table_markdown([wp], 0.0; setups = [Dict(:adaptive => false)])
+        row = last(split(chomp(table), '\n'))
+        @test strip.(split(row, '|'; keepempty = false))[4:5] == ["4.00", "—"]
+    end
 end
 
 @testset "workprecision_suite fixture and setup builder" begin

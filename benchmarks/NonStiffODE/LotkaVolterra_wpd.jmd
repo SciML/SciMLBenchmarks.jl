@@ -51,9 +51,16 @@ plot(sol)
 The canonical `nonstiff_ode_setups` suite benchmarks explicit Runge-Kutta,
 static-array, SIMD, Adams-Bashforth-Moulton, extrapolation, `IRKGL16`, and
 external wrappers in one run and slices the results via `DiffEqDevTools.autoplot`.
+The extrapolation tuning comparison sweeps equal absolute and relative
+tolerances from `1e-8` through `1e-13`.
 
 ```julia
-setups = nonstiff_ode_setups(@__MODULE__; static_prob_choice = 2, include_simd = true)
+extrapolation_tols = 1.0 ./ 10.0 .^ (8:13)
+setups = nonstiff_ode_setups(
+    @__MODULE__; static_prob_choice = 2, include_simd = true,
+    include_extrapolation_tuning = true,
+    extrapolation_tolerances = (abstols = extrapolation_tols, reltols = extrapolation_tols),
+)
 wp = WorkPrecisionSet(
     probs, abstols, reltols, setups;
     appxsol = test_sol, error_estimates = [:final],

@@ -4,6 +4,14 @@ function _notebook_path(folder, file)
     return joinpath(repo_directory, "notebook", basename(folder), file[1:(end - 4)] * ".ipynb")
 end
 
+function _bundle_workprecision_suite(folder, file, output_folder)
+    if basename(folder) == "NonStiffODE" && file in ("LotkaVolterra_wpd.jmd", "Pleiades_wpd.jmd")
+        helper = "workprecision_suite.jl"
+        cp(joinpath(folder, "..", helper), joinpath(dirname(output_folder), helper); force = true)
+    end
+    return nothing
+end
+
 function _render_file(folder, file, build_list)
     Weave.set_chunk_defaults!(:error => false)
     target = joinpath(folder, file)
@@ -12,6 +20,7 @@ function _render_file(folder, file, build_list)
         println("Building Script")
         dir = joinpath(repo_directory, "script", basename(folder))
         mkpath(dir)
+        _bundle_workprecision_suite(folder, file, dir)
         tangle(target; out_path = dir)
     end
     if :html ∈ build_list
@@ -40,6 +49,7 @@ function _render_file(folder, file, build_list)
         println("Building Notebook")
         output = _notebook_path(folder, file)
         mkpath(dirname(output))
+        _bundle_workprecision_suite(folder, file, dirname(output))
         Weave.convert_doc(target, output)
     end
 end

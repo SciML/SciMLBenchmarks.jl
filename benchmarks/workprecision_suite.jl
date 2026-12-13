@@ -56,15 +56,19 @@ end
 
 function measured_order(
         wp, points, error_floor, prob = _effective_problem(wp);
+        adaptive = :adaptive in wp.tags,
         error_estimate::Union{Nothing, Symbol} = nothing,
     )
-    isnothing(wp.dts) && return "—"
+    (adaptive || isnothing(wp.dts)) && return "—"
     est = _table_error_estimate(wp, error_estimate)
     errs = getproperty(wp.errors, est)
     interval = last(prob.tspan) - first(prob.tspan)
     errors = fill(NaN, length(wp.dts))
     for i in points
-        expected = round(Int, interval / wp.dts[i])
+        ratio = interval / wp.dts[i]
+        nearest = round(ratio)
+        expected = isapprox(ratio, nearest; atol = 4eps(ratio), rtol = 0) ?
+            Int(nearest) : ceil(Int, ratio)
         stats = wp.stats[i]
         if !isnothing(stats) && stats.naccept == expected && stats.nreject == 0
             errors[i] = errs[i]
@@ -75,9 +79,10 @@ end
 
 function adaptive_step_rate(
         wp, points, error_floor, prob = _effective_problem(wp);
+        adaptive = :adaptive in wp.tags,
         error_estimate::Union{Nothing, Symbol} = nothing,
     )
-    :adaptive in wp.tags || return "—"
+    adaptive || return "—"
     :accepted_steps_unavailable in wp.tags && return "—"
     est = _table_error_estimate(wp, error_estimate)
     errs = getproperty(wp.errors, est)
@@ -124,12 +129,13 @@ function work_table_markdown(
     for (index, wp) in enumerate(entries)
         setup = _work_setup(wps, setups, index)
         prob = _effective_problem(wp, setup)
+        adaptive = something(_setup_value(setup, :adaptive), :adaptive in wp.tags)
         est = _table_error_estimate(wp, error_estimate)
         errs = getproperty(wp.errors, est)
         points = usable_points(wp; error_estimate = est)
         tags = join(wp.tags, ", ")
-        order = get(() -> measured_order(wp, points, error_floor, prob; error_estimate = est), orders, wp.name)
-        rate = adaptive_step_rate(wp, points, error_floor, prob; error_estimate = est)
+        order = get(() -> measured_order(wp, points, error_floor, prob; adaptive, error_estimate = est), orders, wp.name)
+        rate = adaptive_step_rate(wp, points, error_floor, prob; adaptive, error_estimate = est)
         if isempty(points)
             println(io, "| $(wp.name) | $tags | 0/$(wp.N) | $order | $rate | — | — | — | — |")
             continue
@@ -194,12 +200,51 @@ function _push_solver_setup!(
     return setups
 end
 
+function _push_extrapolation_setups!(setups, mod, exclude_set, tags; prob_choice, tuning, tolerances)
+    deuflhard = :ExtrapolationMidpointDeuflhard
+    hairer_wanner = :ExtrapolationMidpointHairerWanner
+    variants = (
+        (:AitkenNeville, "Aitken-Neville threaded", true, nothing, 1, 4, 9),
+        (deuflhard, "Deuflhard threaded", true, :harmonic, 1, 4, 9),
+        (hairer_wanner, "Hairer-Wanner threaded harmonic", true, :harmonic, 2, 4, 11),
+    )
+    if tuning
+        tags = [tags..., :extrapolation_tuning]
+        variants = (
+            variants...,
+            (deuflhard, "Deuflhard serial (initial order 9)", false, :harmonic, 1, 9, 9),
+            (hairer_wanner, "Hairer-Wanner serial harmonic", false, :harmonic, 2, 4, 11),
+            (hairer_wanner, "Hairer-Wanner threaded Romberg", true, :romberg, 2, 4, 11),
+            (hairer_wanner, "Hairer-Wanner threaded Bulirsch", true, :bulirsch, 2, 4, 11),
+            (hairer_wanner, "Hairer-Wanner threaded (orders 2/10/11)", true, :harmonic, 2, 10, 11),
+            (hairer_wanner, "Hairer-Wanner threaded (orders 5/10/11)", true, :harmonic, 5, 10, 11),
+            (hairer_wanner, "Hairer-Wanner threaded (orders 2/10/15)", true, :harmonic, 2, 10, 15),
+            (hairer_wanner, "Hairer-Wanner threaded (orders 5/6/7)", true, :harmonic, 5, 6, 7),
+        )
+    end
+    first_setup = length(setups) + 1
+    for (solver, label, threading, sequence, min_order, init_order, max_order) in variants
+        kwargs = (; threading, min_order, init_order, max_order)
+        sequence === nothing || (kwargs = (; kwargs..., sequence))
+        _push_solver_setup!(setups, mod, solver, exclude_set, tags; kwargs, prob_choice, name = tuning ? label : nothing)
+    end
+    if tuning && tolerances !== nothing
+        for i in first_setup:length(setups)
+            setups[i][:abstols] = tolerances.abstols
+            setups[i][:reltols] = tolerances.reltols
+        end
+    end
+    return setups
+end
+
 """
     nonstiff_ode_setups(mod::Module = Main; ...) -> Vector{Dict{Symbol, Any}}
 
 Build the canonical Non-Stiff ODE solver suite from the solver constructors currently
 loaded in `mod`, attaching family, provider, role, and variant tags for `autoplot` and
-work-precision tables.
+work-precision tables. Set `include_extrapolation_tuning = true` to compare midpoint
+extrapolation threading, subdivision sequences, and orders. Pass a named tuple
+`extrapolation_tolerances = (; abstols, reltols)` to set a tolerance grid for that comparison.
 """
 function nonstiff_ode_setups(
         mod::Module = Main;
@@ -210,6 +255,8 @@ function nonstiff_ode_setups(
         high_order::Bool = true,
         include_adams::Bool = !dense,
         include_extrapolation::Bool = !dense,
+        include_extrapolation_tuning::Bool = false,
+        extrapolation_tolerances = nothing,
         include_irkgl::Bool = true,
         include_simd::Bool = false,
         include_external::Bool = !dense,
@@ -296,20 +343,9 @@ function nonstiff_ode_setups(
     end
 
     if include_extrapolation
-        _push_solver_setup!(
-            setups, mod, :AitkenNeville, exclude_set, extrap_tags;
-            kwargs = (min_order = 1, max_order = 9, init_order = 4, threading = true),
-            prob_choice,
-        )
-        _push_solver_setup!(
-            setups, mod, :ExtrapolationMidpointDeuflhard, exclude_set, extrap_tags;
-            kwargs = (min_order = 1, max_order = 9, init_order = 4, threading = true),
-            prob_choice,
-        )
-        _push_solver_setup!(
-            setups, mod, :ExtrapolationMidpointHairerWanner, exclude_set, extrap_tags;
-            kwargs = (min_order = 2, max_order = 11, init_order = 4, threading = true),
-            prob_choice,
+        _push_extrapolation_setups!(
+            setups, mod, exclude_set, extrap_tags;
+            prob_choice, tuning = include_extrapolation_tuning, tolerances = extrapolation_tolerances,
         )
         if include_external
             _push_solver_setup!(
@@ -458,6 +494,14 @@ function render_workprecision_suite(
         display_markdown("### Family: $(_format_family_heading(tag))")
         show_family_tables && print_work_table(family_wp, error_floor)
         plot_fn !== nothing && plot_fn(family_wp; plot_kwargs...)
+    end
+
+    if any(wp -> :extrapolation_tuning in wp.tags, wp_set[:])
+        tuning_wp = devtools.filter_by_tags(wp_set, :extrapolation_tuning)
+        views["extrapolation_tuning"] = tuning_wp
+        display_markdown("### Extrapolation Tuning")
+        show_family_tables && print_work_table(tuning_wp, error_floor)
+        plot_fn !== nothing && plot_fn(tuning_wp; plot_kwargs...)
     end
 
     if show_all_table && haskey(views, "all")

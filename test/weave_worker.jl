@@ -1,6 +1,68 @@
 using Pkg: Pkg
 using SciMLBenchmarks: SciMLBenchmarks
 using Test: @test, @testset
+using Weave: include_weave
+
+@testset "bulk Weave skips regular files" begin
+    mktempdir() do directory
+        root = dirname(@__DIR__)
+        benchmarks = mkpath(joinpath(directory, "benchmarks"))
+        folder = mkpath(joinpath(benchmarks, basename(directory)))
+        write(joinpath(folder, "bulk.jmd"), "# Bulk fixture\n\n```julia\nprintln(6 * 7)\n```\n")
+        write(joinpath(benchmarks, "support.jl"), "")
+        previous_root = SciMLBenchmarks.repo_directory
+        try
+            @eval SciMLBenchmarks repo_directory = $directory
+            @test SciMLBenchmarks.weave_all() === nothing
+            output = joinpath(root, "markdown", basename(folder), "bulk.md")
+            @test occursin("42", read(output, String))
+
+            @test SciMLBenchmarks.weave_all((:notebook,)) === nothing
+            output = joinpath(root, "notebook", basename(folder), "bulk.ipynb")
+            @test occursin("println(6 * 7)", read(output, String))
+        finally
+            @eval SciMLBenchmarks repo_directory = $previous_root
+            for format in ("markdown", "script", "notebook")
+                rm(joinpath(root, format, basename(folder)); recursive = true, force = true)
+            end
+        end
+    end
+end
+
+@testset "Weave exports bundle the work-precision helper" begin
+    mktempdir() do directory
+        source = joinpath(directory, "source", "benchmarks")
+        folder = mkpath(joinpath(source, "NonStiffODE"))
+        file = "LotkaVolterra_wpd.jmd"
+        write(joinpath(source, "workprecision_suite.jl"), "const FIXTURE_VALUE = 42\n")
+        write(
+            joinpath(folder, file), """
+            # Artifact fixture
+
+            ```julia
+            Base.include(@__MODULE__, joinpath(@__DIR__, "..", "workprecision_suite.jl"))
+            ```
+            """
+        )
+        previous_root = SciMLBenchmarks.repo_directory
+        output_root = mkpath(joinpath(directory, "output"))
+        try
+            @eval SciMLBenchmarks repo_directory = $output_root
+            SciMLBenchmarks.weave_file(folder, file, (:script, :notebook))
+        finally
+            @eval SciMLBenchmarks repo_directory = $previous_root
+        end
+        rm(source; recursive = true)
+
+        script = joinpath(output_root, "script", "NonStiffODE", "LotkaVolterra_wpd.jl")
+        notebook = joinpath(output_root, "notebook", "NonStiffODE", "LotkaVolterra_wpd.ipynb")
+        @testset "$export_file" for (export_file, load) in ((script, Base.include), (notebook, include_weave))
+            scope = Module(gensym(:ArtifactFixture))
+            load(scope, export_file)
+            @test scope.FIXTURE_VALUE == 42
+        end
+    end
+end
 
 @testset "weave worker environment" begin
     mktempdir() do directory
