@@ -32,9 +32,13 @@ B5 benchmark, which documents their source.
   `Σ ((simulated - data) / 0.05)²` over all experiments, observables and samples. The
   original study reached `J ≈ 3072.5` with its eSS optimizer after about 16 hours; that
   value is drawn on the plot as a reference.
-- **Protocol:** each optimizer gets `BUDGET` seconds of wall-clock time per run, for `NRUNS`
-  runs, and its best cost is recorded at every improvement. One untimed warm-up per
-  optimizer keeps compilation out of the times.
+- **Protocol:** each optimizer gets `BUDGET` seconds (one hour) of wall-clock time per run,
+  for `NRUNS` runs, and its best cost is recorded at every improvement. One untimed warm-up
+  per optimizer keeps compilation out of the times. Optimizers are compared at equal wall
+  time, not at equal iterations or function evaluations: one GPU swarm iteration evaluates
+  every particle, while the CPU optimizers evaluate one point at a time. The budget is long so
+  that the result is not decided by which method starts fastest; the results table also
+  reports each optimizer's cost at half the budget, to show whether it was still improving.
 
 ## Setup
 
@@ -52,7 +56,7 @@ const SyncPSOKernel = ParallelParticleSwarms.ParallelSyncPSOKernel
 const SerialPSO = ParallelParticleSwarms.SerialPSO
 const BACKEND = CUDABackend()
 
-const BUDGET = 300.0            # wall-clock seconds per run
+const BUDGET = 3600.0           # wall-clock seconds per run
 const NRUNS = 3                 # runs per optimizer
 const WARMUP = 1.0              # budget of the untimed warm-up run
 const J_REF = 3072.5            # cost reached by eSS in the BioPreDyn-bench paper
@@ -513,6 +517,8 @@ for (name, p) in checkpoints
     isfinite(a) && a < 1.0e20 || error("$name: GPUTsit5 cost $a is a failed solve")
     abs(a - b) <= COST_TOL || error("$name: |$a - $b| exceeds the tolerance $COST_TOL")
 end
+t_eval = median(@elapsed(b5_cost(SVector{86}(p))) for (_, p) in checkpoints)
+@printf "one CPU evaluation of the cost: %.1f ms (median over the points above)\n" 1.0e3 * t_eval
 ```
 
 ## Optimizers
@@ -522,6 +528,12 @@ and `GN_CRS2_LM`, stopped by their own `maxtime`. The swarms use the same box an
 uniform samples in it. The GPU swarms advance `CHUNK` iterations at a time, with the clock
 read in between. An error in any run, other than the deadline stop of `SerialPSO`, fails
 the build.
+
+The two GPU swarms use the same `NUM_PARTICLES`, so they differ only in their update rule.
+`SerialPSO` runs on the CPU, where each particle costs one evaluation of the cost (ten ODE
+solves) per iteration, so it uses `SERIAL_PARTICLES`: with as many particles as the GPU
+swarms, one iteration would take `NUM_PARTICLES` times the CPU evaluation time printed above,
+tens of minutes, so it would complete only a few iterations within the budget.
 
 ```julia
 # A run's history: (seconds since its start, best cost so far) at every improvement.
@@ -616,30 +628,33 @@ end
 
 ## Results
 
-Per optimizer: the best cost after `BUDGET` seconds in each run (median and best), how many
-runs reached the eSS reference `J_REF` within `BUDGET`, and their median time to reach it.
+Per optimizer: the best cost after `BUDGET` seconds in each run (median and best), the
+median at half the budget (close to the final median if the optimizer had stopped
+improving), how many runs reached the eSS reference `J_REF` within `BUDGET`, and their median
+time to reach it.
 
 ```julia
-@printf "%-28s %14s %14s %10s %14s\n" "optimizer" "median best" "best" "≤ J_REF" "median time"
+@printf "%-28s %14s %14s %16s %10s %14s\n" "optimizer" "median best" "best" "median at half" "≤ J_REF" "median time"
 for l in sort(LABELS; by = l -> median(best_at.(histories[l], BUDGET)))
     b = best_at.(histories[l], BUDGET)
     t = filter(isfinite, time_to.(histories[l], J_REF))
-    @printf "%-28s %14.1f %14.1f %7d/%-2d %14s\n" l median(b) minimum(b) length(t) NRUNS (isempty(t) ? "never" : @sprintf("%.1f s", median(t)))
+    @printf "%-28s %14.1f %14.1f %16.1f %7d/%-2d %14s\n" l median(b) minimum(b) median(best_at.(histories[l], BUDGET / 2)) length(t) NRUNS (isempty(t) ? "never" : @sprintf("%.1f s", median(t)))
 end
 ```
 
 ## Best cost vs. wall-clock time
 
 One line per optimizer: its median run. Lower is better; the dashed line is the eSS
-reference.
+reference. The time axis is logarithmic, to show both the first seconds and the end of the
+hour.
 
 ```julia
 const YTICKS = [3000, 4000, 5000, 7000, 10_000, 20_000]
 function plot_histories()
     fig = Figure(size = (1100, 500))
     ax = Axis(
-        fig[1, 1]; yscale = log10, xlabel = "Wall time (s)", ylabel = "Best cost so far",
-        title = "BioPreDyn-bench B5", limits = ((0, BUDGET), nothing),
+        fig[1, 1]; xscale = log10, yscale = log10, xlabel = "Wall time (s)", ylabel = "Best cost so far",
+        title = "BioPreDyn-bench B5", limits = ((1, BUDGET), nothing),
         yticks = (YTICKS, string.(YTICKS))
     )
     colors = Makie.wong_colors()[[1, 2, 3, 4, 6, 7]]
