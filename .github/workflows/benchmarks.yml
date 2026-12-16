@@ -8,6 +8,7 @@ on:
       - '.github/benchmark_defaults.toml'
       - '.github/scripts/build_benchmark.sh'
       - '.github/scripts/detect-changed-benchmarks.sh'
+      - '.github/scripts/detect-persistent-depot.sh'
       - '.github/scripts/github_known_hosts'
       - '.github/scripts/publish_benchmark_output.sh'
       - '.github/scripts/read-benchmark-config.sh'
@@ -108,7 +109,13 @@ jobs:
         with:
           version: ${{ matrix.julia_version }}
 
+      - name: Detect persistent Julia depot
+        id: depot
+        run: .github/scripts/detect-persistent-depot.sh
+
+      # Archives of a persistent depot exceed the repository's 10 GB cache limit.
       - uses: julia-actions/cache@v3
+        if: steps.depot.outputs.persistent != 'true'
 
       - name: Build benchmark
         run: .github/scripts/build_benchmark.sh "${{ matrix.target }}"
