@@ -54,6 +54,17 @@ get_julia_version() {
     fi
 }
 
+# Succeed if a benchmark directory runs one job per .jmd file
+is_split_benchmark() {
+    local split
+    split=$(read_toml_key "$1/benchmark_config.toml" "split")
+    if [[ -z "${split}" ]]; then
+        split=$(read_toml_key ".github/benchmark_defaults.toml" "split")
+    fi
+    split=${split%%#*}
+    [[ "${split//[[:space:]]/}" == true ]]
+}
+
 # Get full config for a benchmark target (file or directory)
 get_benchmark_config() {
     local target="$1"
