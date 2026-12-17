@@ -32,8 +32,9 @@ sol_endpoint = solve(prob, Vern7(), abstol = 1/10^14, reltol = 1/10^14,
     save_everystep = false, dense = false)
 sol2_endpoint = solve(probstatic, Vern7(), abstol = 1/10^14, reltol = 1/10^14,
     save_everystep = false, dense = false)
-test_sol_dense = [sol, sol2]
-test_sol = [sol_endpoint, sol2_endpoint];
+probs = [prob, probstatic]
+test_sol = [sol_endpoint, sol2_endpoint]
+test_sol_dense = [sol, sol2];
 using Plots;
 gr()
 include(joinpath(@__DIR__, "..", "workprecision_suite.jl"))
@@ -45,46 +46,79 @@ const LOTKA_VOLTERRA_ERROR_FLOOR = 1.0e-14
 plot(sol)
 ```
 
-The endpoint and dense interpolation suites are generated automatically via
-`DiffEqDevTools.autobenchmark` with `NonstiffODE` (discovering loaded
-explicit Runge-Kutta, static-array, SIMD, Adams-Bashforth-Moulton,
-extrapolation, `IRKGL16`, and external wrappers from co-located
-`SciMLBase.alg_spec` metadata) and sliced with `DiffEqDevTools.autoplot`.
-The endpoint-only extrapolation tuning comparison sweeps equal absolute and
-relative tolerances from `1e-8` through `1e-13`. For dense output on this
-periodic problem, continuous $L^2$ error tests each method's interpolant;
-`IRKGL16` suffers because the pinned IRKGaussLegendre release falls back to
-linear interpolation between steps (dense output is being added upstream in
+The endpoint and dense interpolation lanes use the same tagged setup lists as
+the original page and are sliced with `DiffEqDevTools.autoplot` into
+cross-family (`Best of Families`), per-family, tuning, and full summary views
+without re-solving any method. The extrapolation tuning comparison sweeps
+equal absolute and relative tolerances from `1e-8` through `1e-13`. For dense
+output on this periodic problem, continuous $L^2$ error tests each method's
+interpolant; `IRKGL16` suffers because the pinned IRKGaussLegendre release
+falls back to linear interpolation between steps (dense output is being added
+upstream in
 [IRKGaussLegendre.jl#150](https://github.com/SciML/IRKGaussLegendre.jl/pull/150)).
 
 ```julia
 extrapolation_tols = 1.0 ./ 10.0 .^ (8:13)
-profile = NonstiffODE(
-    coverage = :comprehensive,
-    outputs = (:endpoint, :dense),
-    external = :available,
-    include_static = true,
-    include_simd = true,
-    abstols = abstols,
-    reltols = reltols,
-    maxiters = 10000,
-    numruns = 100,
+endpoint_setups = [
+    workprecision_setup(DP5(); name = "DP5", tags = [:explicit_rk]),
+    workprecision_setup(dopri5(); name = "dopri5", tags = [:explicit_rk]),
+    workprecision_setup(Tsit5(); name = "Tsit5", tags = [:explicit_rk]),
+    workprecision_setup(Vern6(); name = "Vern6", tags = [:explicit_rk]),
+    workprecision_setup(Vern7(); name = "Vern7", tags = [:explicit_rk]),
+    workprecision_setup(Vern8(); name = "Vern8", tags = [:explicit_rk]),
+    workprecision_setup(Vern9(); name = "Vern9", tags = [:explicit_rk]),
+    workprecision_setup(DP8(); name = "DP8", tags = [:explicit_rk]),
+    workprecision_setup(dop853(); name = "dop853", tags = [:explicit_rk]),
+    workprecision_setup(IRKGL16(simd = false); name = "IRKGL16", tags = [:explicit_rk]),
+    workprecision_setup(IRKGL16(simd = true); name = "IRKGL16 SIMD", tags = [:explicit_rk]),
+    workprecision_setup(VCABM(); name = "VCABM", tags = [:adams, :multistep]),
+    workprecision_setup(CVODE_Adams(); name = "CVODE_Adams", tags = [:adams]),
+    workprecision_setup(lsoda(); name = "lsoda", tags = [:multistep]),
+    workprecision_setup(odex(); name = "odex", tags = [:extrapolation]),
+    workprecision_setup(ddeabm(); name = "ddeabm", tags = [:adams, :multistep]),
+    workprecision_setup(ARKODE(Sundials.Explicit(), order = 6); name = "ARKODE", tags = [:explicit_rk]),
+    workprecision_setup(Tsit5(); prob_choice = 2, name = "Tsit5 Static", tags = [:explicit_rk]),
+    workprecision_setup(Vern6(); prob_choice = 2, name = "Vern6 Static", tags = [:explicit_rk]),
+    workprecision_setup(Vern9(); prob_choice = 2, name = "Vern9 Static", tags = [:explicit_rk]),
+    workprecision_setup(MER5v2(); prob_choice = 2, name = "MER5v2 Static", tags = [:explicit_rk]),
+    workprecision_setup(RK6v4(); prob_choice = 2, name = "RK6v4 Static", tags = [:explicit_rk]),
+]
+append!(endpoint_setups, extrapolation_tuning_setups(
+    @__MODULE__;
+    tolerances = (abstols = extrapolation_tols, reltols = extrapolation_tols),
+    lanes = (:endpoint,),
+))
+wp_endpoint = WorkPrecisionSet(
+    probs, abstols, reltols, endpoint_setups; appxsol = test_sol,
+    save_everystep = false, verbose = SciMLLogging.None(), maxiters = 10000, numruns = 100,
 )
-report = autobenchmark(
-    prob, profile;
-    static_prob = probstatic,
-    reference = test_sol,
-    dense_reference = test_sol_dense,
-    extra_setups = extrapolation_tuning_setups(
-        @__MODULE__;
-        tolerances = (abstols = extrapolation_tols, reltols = extrapolation_tols),
-    ),
-    env = @__MODULE__,
-    problem_name = "LotkaVolterra",
-    verbose = SciMLLogging.None(),
+render_workprecision_lane(
+    :endpoint, wp_endpoint, LOTKA_VOLTERRA_ERROR_FLOOR;
+    plot_fn = (s; kwargs...) -> display(plot(s; kwargs...)),
 )
-render_workprecision_report(
-    report, LOTKA_VOLTERRA_ERROR_FLOOR;
+```
+
+```julia
+dense_setups = [
+    workprecision_setup(DP5(); name = "DP5", tags = [:explicit_rk]),
+    workprecision_setup(Tsit5(); name = "Tsit5", tags = [:explicit_rk]),
+    workprecision_setup(Vern6(); name = "Vern6", tags = [:explicit_rk]),
+    workprecision_setup(Vern7(); name = "Vern7", tags = [:explicit_rk]),
+    workprecision_setup(Vern8(); name = "Vern8", tags = [:explicit_rk]),
+    workprecision_setup(Vern9(); name = "Vern9", tags = [:explicit_rk]),
+    workprecision_setup(DP8(); name = "DP8", tags = [:explicit_rk]),
+    workprecision_setup(IRKGL16(simd = false); name = "IRKGL16", tags = [:explicit_rk]),
+    workprecision_setup(IRKGL16(simd = true); name = "IRKGL16 SIMD", tags = [:explicit_rk]),
+    workprecision_setup(Tsit5(); prob_choice = 2, name = "Tsit5 Static", tags = [:explicit_rk]),
+    workprecision_setup(Vern6(); prob_choice = 2, name = "Vern6 Static", tags = [:explicit_rk]),
+]
+wp_dense = WorkPrecisionSet(
+    probs, abstols, reltols, dense_setups; appxsol = test_sol_dense,
+    error_estimate = :L2, dense_errors = true, verbose = SciMLLogging.None(),
+    maxiters = 10000, numruns = 100,
+)
+render_workprecision_lane(
+    :dense_output, wp_dense, LOTKA_VOLTERRA_ERROR_FLOOR;
     plot_fn = (s; kwargs...) -> display(plot(s; kwargs...)),
 )
 ```
@@ -99,4 +133,3 @@ and the gap is largest when measuring dense interpolation accuracy.
 using SciMLBenchmarks
 SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder], WEAVE_ARGS[:file])
 ```
-

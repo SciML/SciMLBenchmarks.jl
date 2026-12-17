@@ -108,6 +108,8 @@ to `wp.error_estimate` when available, otherwise `:final`). Array-valued problem
 corresponding setup's `:prob_choice`, defaulting to the first problem as `WorkPrecisionSet`
 does. Tag a setup with `:accepted_steps_unavailable` when its solver wrapper does not report
 accepted-step counts, and `:rhs_calls_unavailable` when RHS counts are unavailable/SIMD.
+The error, time, RHS-call and accepted-step columns all describe the minimum-error
+observation, so the time is the time at that error rather than the fastest run.
 """
 function work_table_markdown(
         wps, error_floor;
@@ -116,7 +118,7 @@ function work_table_markdown(
         error_estimate::Union{Nothing, Symbol} = nothing,
     )
     io = IOBuffer()
-    println(io, "| Algorithm | Tags | Usable points | Fixed-step order | Adaptive-step rate | Best error | Best time (s) | RHS calls | Accepted steps |")
+    println(io, "| Algorithm | Tags | Usable points | Fixed-step order | Adaptive-step rate | Best error | Time at best error (s) | RHS calls | Accepted steps |")
     println(io, "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     entries = wps isa AbstractVector ? wps : wps[:]
     for (index, wp) in enumerate(entries)
@@ -178,13 +180,38 @@ function _resolve_symbol(mod::Module, sym::Symbol)
 end
 
 """
+    workprecision_setup(alg; name = nothing, tags = Symbol[], prob_choice = nothing,
+        kwargs...) -> Dict{Symbol, Any}
+
+Build one `WorkPrecisionSet` setup entry. `name` labels the series, `tags` are merged
+with the tags derived from the algorithm, `prob_choice` selects an array-valued problem,
+and remaining keywords are forwarded to the solver where `SciMLBase` accepts them.
+"""
+function workprecision_setup(
+        alg;
+        name = nothing,
+        tags = Symbol[],
+        prob_choice = nothing,
+        kwargs...,
+    )
+    setup = Dict{Symbol, Any}(:alg => alg)
+    name === nothing || (setup[:name] = name)
+    isempty(tags) || (setup[:tags] = collect(tags))
+    prob_choice === nothing || (setup[:prob_choice] = prob_choice)
+    for (key, value) in kwargs
+        setup[key] = value
+    end
+    return setup
+end
+
+"""
     extrapolation_tuning_setups(mod::Module = Main; tolerances = nothing,
         prob_choice = nothing, lanes = (:endpoint,)) -> Vector{Dict{Symbol, Any}}
 
 Build midpoint-extrapolation tuning variants (threading, subdivision sequence, and order
-bounds) tagged with `:extrapolation_tuning` to pass via `extra_setups` into
-`DiffEqDevTools.autobenchmark`. Standard solver selection comes from `SciMLBase.alg_spec`
-and `DiffEqDevTools` profiles rather than manual lists.
+bounds) tagged with `:extrapolation_tuning` for inclusion in a `WorkPrecisionSet` setup
+list. Solvers missing from `mod` are skipped, and `tolerances` gives the variants their
+own `:abstols` and `:reltols` sweep.
 """
 function extrapolation_tuning_setups(
         mod::Module = Main;
@@ -314,30 +341,15 @@ function render_workprecision_suite(
 end
 
 """
-    render_workprecision_report(report, error_floor; show_exclusions = true, kwargs...)
+    render_workprecision_lane(lane, wp_set, error_floor; kwargs...)
 
-Render each lane in a `DiffEqDevTools.BenchmarkReport` via [`render_workprecision_suite`](@ref),
-followed by the report's candidate exclusion summary when `show_exclusions = true`.
+Render one benchmark lane (`:endpoint` or `:dense_output`) under its heading via
+[`render_workprecision_suite`](@ref). Call it once per Weave chunk so each lane's
+figures stay with its tables.
 """
-function render_workprecision_report(
-        report, error_floor;
-        show_exclusions::Bool = true,
-        kwargs...,
-    )
-    all_views = Dict{Symbol, Any}()
-    for lane in report.lane_order
-        wp_set = report.lanes[lane]
-        display_markdown("## $(_format_lane_heading(lane))")
-        all_views[lane] = render_workprecision_suite(wp_set, error_floor; kwargs...)
-    end
-    if show_exclusions && !isempty(report.skipped)
-        devtools = parentmodule(typeof(report))
-        if isdefined(devtools, :exclusion_table)
-            display_markdown("## Skipped / Unavailable Candidates")
-            display_markdown(devtools.exclusion_table(report))
-        end
-    end
-    return all_views
+function render_workprecision_lane(lane::Symbol, wp_set, error_floor; kwargs...)
+    display_markdown("## $(_format_lane_heading(lane))")
+    return render_workprecision_suite(wp_set, error_floor; kwargs...)
 end
 
 function assert_work_table_markdown_fixture()
@@ -395,6 +407,20 @@ function assert_work_table_markdown_fixture()
     )
     zero_row = only(split(chomp(work_table_markdown([zero_wp], 1.0e-12)), '\n')[3:end])
     @assert zero_row == "| ExactEndpoint | adaptive | 2/2 | — | — | 0 | 2 | 23 | 5 |" "unexpected zero-error row: $zero_row"
+
+    # The time column pairs with the minimum-error point, not the fastest one.
+    paired_wp = (
+        name = "Paired", prob, times = [2.0, 4.0],
+        errors = (final = [0.1, 0.0001],), tags = [:adaptive], dts = nothing, N = 2,
+        stats = [(nf = 10, nf2 = 0, naccept = 3), (nf = 20, nf2 = 0, naccept = 5)],
+    )
+    paired_table = work_table_markdown([paired_wp], 0.0)
+    @assert occursin(
+        "| Algorithm | Tags | Usable points | Fixed-step order | Adaptive-step rate | Best error | Time at best error (s) | RHS calls | Accepted steps |",
+        paired_table,
+    )
+    paired_row = only(split(chomp(paired_table), '\n')[3:end])
+    @assert strip.(split(paired_row, '|'; keepempty = false))[6:8] == ["0.0001", "4", "20"] "unexpected paired row: $paired_row"
 
     array_probs = [(tspan = (0.0, 2.0),), (tspan = (0.0, 8.0),)]
     dts = [0.5, 0.25, 0.125]

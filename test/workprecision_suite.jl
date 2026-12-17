@@ -64,6 +64,21 @@ end
     end
 end
 
+@testset "workprecision setup entries" begin
+    alg = MockSolverEnv.ExtrapolationMidpointDeuflhard(threading = true)
+    setup = SuiteHelperTest.workprecision_setup(
+        alg; name = "tuned", tags = [:extrapolation_tuning], prob_choice = 2,
+        abstols = [1.0e-8], reltols = [1.0e-8], maxiters = 10,
+    )
+    @test setup[:alg] === alg
+    @test setup[:name] == "tuned"
+    @test setup[:tags] == [:extrapolation_tuning]
+    @test setup[:prob_choice] == 2
+    @test setup[:abstols] == [1.0e-8] && setup[:reltols] == [1.0e-8]
+    @test setup[:maxiters] == 10
+    @test collect(keys(SuiteHelperTest.workprecision_setup(alg))) == [:alg]
+end
+
 @testset "fixed-step order with a partial final step" begin
     for (dts, accepted) in (([0.22, 0.11, 0.055], (5, 10, 19)), (prevfloat.([0.2, 0.1, 0.05]), (5, 10, 20)))
         wp = (
