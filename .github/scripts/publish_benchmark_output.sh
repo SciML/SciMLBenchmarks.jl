@@ -55,20 +55,21 @@ export GIT_SSH_COMMAND
 # Publish jobs from different master runs are not serialized by a concurrency
 # group (that would let a newly queued publish cancel a pending one and lose
 # its results). Instead, tolerate concurrent publishes: if the push is
-# rejected because another run pushed first, re-clone and try again. Each
-# attempt copies the same files on top of the newest SciMLBenchmarksOutput, so
-# retrying is safe; there is nothing to merge.
-MAX_ATTEMPTS=${PUBLISH_MAX_ATTEMPTS:-6}
+# rejected because another run pushed first, fetch the new tip into the same
+# clone and try again. A fresh clone takes over a minute, long enough for yet
+# another publish to land. Each attempt copies the same files on top of the
+# newest SciMLBenchmarksOutput, so retrying is safe; there is nothing to merge.
+MAX_ATTEMPTS=${PUBLISH_MAX_ATTEMPTS:-20}
 OUTPUT_REPO=${PUBLISH_OUTPUT_REPO:-git@github.com:SciML/SciMLBenchmarksOutput}
 # Optional hook run after the clone, before the push (used by the local test to
 # inject a concurrent push). Unset in CI.
 PUBLISH_PRE_PUSH_HOOK=${PUBLISH_PRE_PUSH_HOOK:-}
+temp_dir="$publish_dir/output"
+mkdir "$temp_dir"
+git -C "${temp_dir}" clone --depth 1 "${OUTPUT_REPO}" .
+
 attempt=1
 while true; do
-    temp_dir="$publish_dir/output"
-    mkdir "$temp_dir"
-    git -C "${temp_dir}" clone --depth 1 "${OUTPUT_REPO}" .
-
     # Copy output artifacts into it
     for d in docs html notebook pdf script markdown; do
         if [[ -d "${d}" ]]; then
@@ -94,13 +95,14 @@ Published by build of: ${GITHUB_REPOSITORY}@${GITHUB_SHA}"
         break
     fi
 
-    rm -rf "${temp_dir}"
     if [[ "${attempt}" -ge "${MAX_ATTEMPTS}" ]]; then
         echo "::error::Failed to push to SciMLBenchmarksOutput after ${attempt} attempts."
         exit 1
     fi
     # Jitter so two publishers that collided don't retry in lock-step.
-    sleep $((10 + RANDOM % 20))
+    sleep $((1 + RANDOM % 10))
     attempt=$((attempt + 1))
     echo "Push rejected (another publish likely landed first); retrying (attempt ${attempt}/${MAX_ATTEMPTS})..."
+    git -C "${temp_dir}" fetch --depth 1 origin HEAD
+    git -C "${temp_dir}" reset --quiet --hard FETCH_HEAD
 done

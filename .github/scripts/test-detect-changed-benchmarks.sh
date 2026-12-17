@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+export LC_ALL=C
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/detect-changed-benchmarks.XXXXXX")
@@ -16,6 +17,9 @@ printf '[deps]\n' > "${FIXTURE}/benchmarks/Alpha/Project.toml"
 printf 'julia_version = "1.11.9"\n' > "${FIXTURE}/benchmarks/Alpha/Manifest.toml"
 printf '[deps]\n' > "${FIXTURE}/benchmarks/Beta/Project.toml"
 printf 'julia_version = "1.11.9"\n' > "${FIXTURE}/benchmarks/Beta/Manifest.toml"
+
+printf '# Page\n' > "${FIXTURE}/benchmarks/Alpha/page.jmd"
+printf '# Page\n' > "${FIXTURE}/benchmarks/Beta/page.jmd"
 
 git -C "${FIXTURE}" init -q -b master
 git -C "${FIXTURE}" config user.name "Detector Test"
@@ -52,8 +56,8 @@ TARGETS=$(sed -n 's/^matrix=//p' "${OUTPUT_FILE}" \
     | cut -d'"' -f4 \
     | sort)
 
-if [[ "${TARGETS}" != "benchmarks/Beta" ]]; then
-    printf 'Expected only benchmarks/Beta for the second push, got:\n%s\n' "${TARGETS}" >&2
+if [[ "${TARGETS}" != "benchmarks/Beta/page.jmd" ]]; then
+    printf 'Expected only benchmarks/Beta/page.jmd for the second push, got:\n%s\n' "${TARGETS}" >&2
     exit 1
 fi
 
@@ -77,8 +81,8 @@ SUPPORT_TARGETS=$(sed -n 's/^matrix=//p' "${SUPPORT_OUTPUT_FILE}" \
     | cut -d'"' -f4 \
     | sort || true)
 
-if [[ "${SUPPORT_TARGETS}" != "benchmarks/Alpha" ]]; then
-    printf 'Expected benchmarks/Alpha for a support-file change, got:\n%s\n' \
+if [[ "${SUPPORT_TARGETS}" != "benchmarks/Alpha/page.jmd" ]]; then
+    printf 'Expected benchmarks/Alpha/page.jmd for a support-file change, got:\n%s\n' \
         "${SUPPORT_TARGETS}" >&2
     exit 1
 fi
@@ -134,9 +138,9 @@ assert_detection() {
 
 printf '# First page\n' > "${FIXTURE}/benchmarks/Alpha/first.jmd"
 printf '# Second page\n' > "${FIXTURE}/benchmarks/Alpha/second.jmd"
-printf '# Normal page\n' > "${FIXTURE}/benchmarks/Beta/page.jmd"
-printf '\n' >> "${FIXTURE}/benchmarks/Beta/Project.toml"
-printf 'split = true\nrunner = ["split-test"]\ntimeout = 90\n' \
+rm "${FIXTURE}/benchmarks/Alpha/page.jmd"
+printf 'split = false\n' > "${FIXTURE}/benchmarks/Beta/benchmark_config.toml"
+printf 'runner = ["split-test"]\ntimeout = 90\n' \
     > "${FIXTURE}/benchmarks/Alpha/benchmark_config.toml"
 SPLIT_TARGETS=$'benchmarks/Alpha/first.jmd\nbenchmarks/Alpha/second.jmd'
 assert_detection "${SPLIT_TARGETS}"$'\nbenchmarks/Beta'
@@ -162,6 +166,13 @@ assert_detection 'benchmarks/Beta' benchmarks/Beta
 
 printf 'split = false\n' > "${FIXTURE}/benchmarks/Alpha/benchmark_config.toml"
 assert_detection 'benchmarks/Alpha'
+assert_detection 'benchmarks/Alpha' benchmarks/Alpha
+
+# A folder without a split setting follows the repository default.
+rm "${FIXTURE}/benchmarks/Alpha/benchmark_config.toml"
+assert_detection "${SPLIT_TARGETS}"
+sed -i.bak 's/^split = true$/split = false/' "${FIXTURE}/.github/benchmark_defaults.toml"
+rm "${FIXTURE}/.github/benchmark_defaults.toml.bak"
 assert_detection 'benchmarks/Alpha' benchmarks/Alpha
 
 printf 'split = true   # One job per page\n' > "${FIXTURE}/benchmarks/Alpha/benchmark_config.toml"
