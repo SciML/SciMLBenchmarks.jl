@@ -91,6 +91,46 @@ emulate_publish
 git --git-dir=output.git show HEAD:markdown/page.md | cmp markdown/page.md -
 echo 'Published the expected artifact over SSH with an empty runner home.'
 
+# Another publisher lands first on attempts 1-3, changing its own page and ours.
+cat > concurrent-publish <<'EOF_HOOK'
+#!/bin/bash
+set -eu
+[[ "$1" -le 3 ]] || exit 0
+unset GIT_ALLOW_PROTOCOL
+work=$(mktemp -d)
+git clone -q "$TEST_OUTPUT_REPO" "$work"
+printf 'other %s\n' "$1" | tee "$work/markdown/other$1.md" > "$work/markdown/page.md"
+git -C "$work" add .
+git -C "$work" -c user.name=Other -c user.email=other@example.org commit -q -m "other $1"
+git -C "$work" push -q
+rm -rf "$work"
+EOF_HOOK
+chmod +x concurrent-publish
+export PUBLISH_PRE_PUSH_HOOK="$fixture/concurrent-publish"
+printf 'updated result\n' > markdown/page.md
+emulate_publish > concurrent.log 2>&1 || { cat concurrent.log >&2; exit 1; }
+grep -F 'Published on attempt 4.' concurrent.log
+clones=$(grep -c '^Cloning into' concurrent.log)
+if [[ "$clones" -ne 1 ]]; then
+    echo "Expected one clone across all attempts, got $clones." >&2
+    exit 1
+fi
+git --git-dir=output.git show HEAD:markdown/page.md | cmp markdown/page.md -
+for i in 1 2 3; do
+    [[ "$(git --git-dir=output.git show "HEAD:markdown/other$i.md")" == "other $i" ]]
+done
+[[ "$(git --git-dir=output.git rev-list --count HEAD)" -eq 6 ]]
+
+printf 'late result\n' > markdown/page.md
+if PUBLISH_MAX_ATTEMPTS=2 emulate_publish > exhausted.log 2>&1; then
+    echo 'Unexpectedly succeeded after exhausting every attempt.' >&2
+    exit 1
+fi
+grep -F 'Failed to push to SciMLBenchmarksOutput after 2 attempts.' exhausted.log
+unset PUBLISH_PRE_PUSH_HOOK
+test -z "$(ls -A "$TMPDIR")"
+echo 'Retried concurrent publishes from one clone and kept every page.'
+
 test -s "$script_dir/github_known_hosts"
 grep -q '^github.com ' "$script_dir/github_known_hosts"
 pinned=$(ssh-keygen -lf "$script_dir/github_known_hosts" | awk '$3=="github.com"{print $2}')
