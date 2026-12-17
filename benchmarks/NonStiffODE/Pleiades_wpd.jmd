@@ -45,13 +45,14 @@ include(joinpath(@__DIR__, "..", "workprecision_suite.jl"))
 const PLEIADES_ERROR_FLOOR = 1.0e-9
 ```
 
-The endpoint and dense interpolation suites are each generated from the shared
-`nonstiff_ode_setups` catalog and sliced with `DiffEqDevTools.autoplot` into
-cross-family (`Best of Families`), per-family, and full summary views without
-re-solving any method. Rate calculations exclude errors at or below `1e-9`, a
-conservative bound above the measured final-point gap between the reference and
-a tighter solve; an em dash means that the rate or counter is unavailable or
-unresolved.
+The endpoint and dense interpolation suites are generated automatically via
+`DiffEqDevTools.autobenchmark` with `NonstiffODE` (discovering loaded solvers
+from co-located `SciMLBase.alg_spec` metadata) and sliced with
+`DiffEqDevTools.autoplot` into cross-family (`Best of Families`), per-family,
+and full summary views without re-solving any method. Rate calculations exclude
+errors at or below `1e-9`, a conservative bound above the measured final-point
+gap between the reference and a tighter solve; an em dash means that the rate
+or counter is unavailable or unresolved.
 
 ```julia
 sol = solve(prob, Vern8(), abstol = 1/10^12, reltol = 1/10^10, maxiters = 1000000)
@@ -62,34 +63,28 @@ test_sol = sol_endpoint
 plot(sol)
 ```
 
-## Endpoint Error Suite
-
 ```julia
-setups = nonstiff_ode_setups(@__MODULE__; include_sdc = true, include_extrapolation_tuning = true)
-wp = WorkPrecisionSet(
-    prob, abstols, reltols, setups;
-    appxsol = test_sol, error_estimates = [:final],
-    save_everystep = false, verbose = SciMLLogging.None(),
-    numruns = 100, maxiters = 10000,
+profile = NonstiffODE(
+    coverage = :comprehensive,
+    outputs = (:endpoint, :dense),
+    external = :available,
+    include_sdc = true,
+    abstols = abstols,
+    reltols = reltols,
+    numruns = 100,
+    maxiters = 10000,
 )
-render_workprecision_suite(
-    wp, PLEIADES_ERROR_FLOOR;
-    plot_fn = (s; kwargs...) -> display(plot(s; kwargs...)),
+report = autobenchmark(
+    prob, profile;
+    reference = test_sol,
+    dense_reference = test_sol_dense,
+    extra_setups = extrapolation_tuning_setups(@__MODULE__),
+    env = @__MODULE__,
+    problem_name = "Pleiades",
+    verbose = SciMLLogging.None(),
 )
-```
-
-## Dense Interpolation Suite
-
-```julia
-dense_setups = nonstiff_ode_setups(@__MODULE__; dense = true)
-wp_dense = WorkPrecisionSet(
-    prob, abstols, reltols, dense_setups;
-    appxsol = test_sol_dense, error_estimates = [:final, :l2, :L2],
-    error_estimate = :L2, verbose = SciMLLogging.None(),
-    numruns = 100, maxiters = 10000,
-)
-render_workprecision_suite(
-    wp_dense, PLEIADES_ERROR_FLOOR;
+render_workprecision_report(
+    report, PLEIADES_ERROR_FLOOR;
     plot_fn = (s; kwargs...) -> display(plot(s; kwargs...)),
 )
 ```
@@ -98,16 +93,15 @@ render_workprecision_suite(
 
 `SDC` from OrdinaryDiffEqSDC iterates the explicit-Euler sweeper `SDCSweeper.FE`
 over four Radau-right Legendre nodes (`num_sweeps = 4` giving order 5, and
-`num_sweeps = 7` reaching the order-7 collocation cap). The diagnostic below
-confirms that both sweep counts stay well above the reference floor across the
-tested tolerances.
+`num_sweeps = 7` reaching the order-7 collocation order). Because the Pleiades
+reference solve is only accurate to about `1e-10`, the high-order SDC points at
+tighter tolerances can hit the reference floor:
 
 ```julia
-using Statistics
-tighter_ref = solve(prob, Vern9(), abstol = 1 / 10^14, reltol = 1 / 10^12,
-    maxiters = 1000000)
-ref_floor = mean(abs.(sol.u[end] - tighter_ref.u[end]))
-println("Final-point gap between the reference and a tighter solve: ", ref_floor)
+using Statistics: mean
+ref_check = solve(prob, Vern8(), abstol = 1e-14, reltol = 1e-12, maxiters = 1000000)
+ref_floor = mean(abs.(ref_check.u[end] - test_sol(ref_check.t[end])))
+println("Estimated reference final-point gap: $ref_floor")
 for (name, sweeps) in (("SDC-FE (4 nodes, 4 sweeps)", 4), ("SDC-FE (4 nodes, 7 sweeps)", 7))
     alg = SDC(sweeper = SDCSweeper.FE, num_nodes = 4, num_sweeps = sweeps)
     for (abstol, reltol) in zip(abstols, reltols)
@@ -129,3 +123,4 @@ performs competitively at looser tolerances.
 using SciMLBenchmarks
 SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder], WEAVE_ARGS[:file])
 ```
+

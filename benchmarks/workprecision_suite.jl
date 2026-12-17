@@ -1,12 +1,5 @@
 using Printf: @sprintf
 
-# Register family tags used by NonStiffODE suites when DiffEqDevTools is loaded in the
-# calling module (required for DiffEqDevTools 3.6.3 before upstream tag_kind additions).
-if isdefined(@__MODULE__, :DiffEqDevTools)
-    DiffEqDevTools.tag_kind(::Val{:implicit_rk}) = :family
-    DiffEqDevTools.tag_kind(::Val{:sdc}) = :family
-end
-
 function _table_error_estimate(wp, error_estimate)
     error_estimate !== nothing && return error_estimate
     if hasproperty(wp, :error_estimate)
@@ -123,17 +116,18 @@ function work_table_markdown(
         error_estimate::Union{Nothing, Symbol} = nothing,
     )
     io = IOBuffer()
-    println(io, "| Algorithm | Tags | Usable points | Observed order | Adaptive-step rate | Best error | Time (s) | RHS calls | Accepted steps |")
-    println(io, "|:--|:--|--:|--:|--:|--:|--:|--:|--:|")
+    println(io, "| Algorithm | Tags | Usable points | Fixed-step order | Adaptive-step rate | Best error | Best time (s) | RHS calls | Accepted steps |")
+    println(io, "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     entries = wps isa AbstractVector ? wps : wps[:]
     for (index, wp) in enumerate(entries)
-        setup = _work_setup(wps, setups, index)
-        prob = _effective_problem(wp, setup)
-        adaptive = something(_setup_value(setup, :adaptive), :adaptive in wp.tags)
         est = _table_error_estimate(wp, error_estimate)
         errs = getproperty(wp.errors, est)
         points = usable_points(wp; error_estimate = est)
-        tags = join(wp.tags, ", ")
+        tags = join(string.(wp.tags), ", ")
+        setup = _work_setup(wps, setups, index)
+        prob = _effective_problem(wp, setup)
+        adaptive_override = _setup_value(setup, :adaptive)
+        adaptive = adaptive_override isa Bool ? adaptive_override : (:adaptive in wp.tags)
         order = get(() -> measured_order(wp, points, error_floor, prob; adaptive, error_estimate = est), orders, wp.name)
         rate = adaptive_step_rate(wp, points, error_floor, prob; adaptive, error_estimate = est)
         if isempty(points)
@@ -183,253 +177,54 @@ function _resolve_symbol(mod::Module, sym::Symbol)
     return isdefined(mod, sym) ? getfield(mod, sym) : nothing
 end
 
-function _push_solver_setup!(
-        setups, mod::Module, sym::Symbol, exclude_set::Set{Symbol},
-        tags::Vector{Symbol}; args = (), kwargs = NamedTuple(),
-        name = nothing, prob_choice = nothing, auto_tags = nothing,
-    )
-    sym in exclude_set && return setups
-    ctor = _resolve_symbol(mod, sym)
-    ctor === nothing && return setups
-    alg = ctor(args...; kwargs...)
-    entry = Dict{Symbol, Any}(:alg => alg, :tags => copy(tags))
-    name !== nothing && (entry[:name] = name)
-    prob_choice !== nothing && (entry[:prob_choice] = prob_choice)
-    auto_tags !== nothing && (entry[:auto_tags] = auto_tags)
-    push!(setups, entry)
-    return setups
-end
+"""
+    extrapolation_tuning_setups(mod::Module = Main; tolerances = nothing,
+        prob_choice = nothing, lanes = (:endpoint,)) -> Vector{Dict{Symbol, Any}}
 
-function _push_extrapolation_setups!(setups, mod, exclude_set, tags; prob_choice, tuning, tolerances)
+Build midpoint-extrapolation tuning variants (threading, subdivision sequence, and order
+bounds) tagged with `:extrapolation_tuning` to pass via `extra_setups` into
+`DiffEqDevTools.autobenchmark`. Standard solver selection comes from `SciMLBase.alg_spec`
+and `DiffEqDevTools` profiles rather than manual lists.
+"""
+function extrapolation_tuning_setups(
+        mod::Module = Main;
+        tolerances = nothing,
+        prob_choice = nothing,
+        lanes = (:endpoint,),
+    )
+    setups = Dict{Symbol, Any}[]
     deuflhard = :ExtrapolationMidpointDeuflhard
     hairer_wanner = :ExtrapolationMidpointHairerWanner
+    tags = [:ordinarydiffeq, :extrapolation, :nonstiff, :extrapolation_tuning]
     variants = (
         (:AitkenNeville, "Aitken-Neville threaded", true, nothing, 1, 4, 9),
         (deuflhard, "Deuflhard threaded", true, :harmonic, 1, 4, 9),
         (hairer_wanner, "Hairer-Wanner threaded harmonic", true, :harmonic, 2, 4, 11),
+        (deuflhard, "Deuflhard serial (initial order 9)", false, :harmonic, 1, 9, 9),
+        (hairer_wanner, "Hairer-Wanner serial harmonic", false, :harmonic, 2, 4, 11),
+        (hairer_wanner, "Hairer-Wanner threaded Romberg", true, :romberg, 2, 4, 11),
+        (hairer_wanner, "Hairer-Wanner threaded Bulirsch", true, :bulirsch, 2, 4, 11),
+        (hairer_wanner, "Hairer-Wanner threaded (orders 2/10/11)", true, :harmonic, 2, 10, 11),
+        (hairer_wanner, "Hairer-Wanner threaded (orders 5/10/11)", true, :harmonic, 5, 10, 11),
+        (hairer_wanner, "Hairer-Wanner threaded (orders 2/10/15)", true, :harmonic, 2, 10, 15),
+        (hairer_wanner, "Hairer-Wanner threaded (orders 5/6/7)", true, :harmonic, 5, 6, 7),
     )
-    if tuning
-        tags = [tags..., :extrapolation_tuning]
-        variants = (
-            variants...,
-            (deuflhard, "Deuflhard serial (initial order 9)", false, :harmonic, 1, 9, 9),
-            (hairer_wanner, "Hairer-Wanner serial harmonic", false, :harmonic, 2, 4, 11),
-            (hairer_wanner, "Hairer-Wanner threaded Romberg", true, :romberg, 2, 4, 11),
-            (hairer_wanner, "Hairer-Wanner threaded Bulirsch", true, :bulirsch, 2, 4, 11),
-            (hairer_wanner, "Hairer-Wanner threaded (orders 2/10/11)", true, :harmonic, 2, 10, 11),
-            (hairer_wanner, "Hairer-Wanner threaded (orders 5/10/11)", true, :harmonic, 5, 10, 11),
-            (hairer_wanner, "Hairer-Wanner threaded (orders 2/10/15)", true, :harmonic, 2, 10, 15),
-            (hairer_wanner, "Hairer-Wanner threaded (orders 5/6/7)", true, :harmonic, 5, 6, 7),
-        )
-    end
-    first_setup = length(setups) + 1
     for (solver, label, threading, sequence, min_order, init_order, max_order) in variants
+        ctor = _resolve_symbol(mod, solver)
+        ctor === nothing && continue
         kwargs = (; threading, min_order, init_order, max_order)
         sequence === nothing || (kwargs = (; kwargs..., sequence))
-        _push_solver_setup!(setups, mod, solver, exclude_set, tags; kwargs, prob_choice, name = tuning ? label : nothing)
-    end
-    if tuning && tolerances !== nothing
-        for i in first_setup:length(setups)
-            setups[i][:abstols] = tolerances.abstols
-            setups[i][:reltols] = tolerances.reltols
-        end
-    end
-    return setups
-end
-
-"""
-    nonstiff_ode_setups(mod::Module = Main; ...) -> Vector{Dict{Symbol, Any}}
-
-Build the canonical Non-Stiff ODE solver suite from the solver constructors currently
-loaded in `mod`, attaching family, provider, role, and variant tags for `autoplot` and
-work-precision tables. Set `include_extrapolation_tuning = true` to compare midpoint
-extrapolation threading, subdivision sequences, and orders. Pass a named tuple
-`extrapolation_tolerances = (; abstols, reltols)` to set a tolerance grid for that comparison.
-"""
-function nonstiff_ode_setups(
-        mod::Module = Main;
-        prob_choice = nothing,
-        static_prob_choice = nothing,
-        dense::Bool = false,
-        low_order::Bool = true,
-        high_order::Bool = true,
-        include_adams::Bool = !dense,
-        include_extrapolation::Bool = !dense,
-        include_extrapolation_tuning::Bool = false,
-        extrapolation_tolerances = nothing,
-        include_irkgl::Bool = true,
-        include_simd::Bool = false,
-        include_external::Bool = !dense,
-        include_sdc::Bool = false,
-        exclude = Symbol[],
-        extra = Dict{Symbol, Any}[],
-    )
-    exclude_set = Set{Symbol}(exclude)
-    setups = Dict{Symbol, Any}[]
-
-    rk_tags = [:ordinarydiffeq, :explicit_rk, :nonstiff]
-    rk_ref_tags = [rk_tags..., :reference]
-    adams_tags = [:ordinarydiffeq, :adams, :multistep, :nonstiff]
-    extrap_tags = [:ordinarydiffeq, :extrapolation, :nonstiff]
-    irkgl_tags = [:irkgl, :implicit_rk, :nonstiff]
-    irkgl_simd_tags = [irkgl_tags..., :simd, :rhs_calls_unavailable]
-    simd_rk_tags = [:ordinarydiffeq, :simd_rk, :explicit_rk, :nonstiff, :rhs_calls_unavailable]
-
-    if low_order
-        _push_solver_setup!(setups, mod, :DP5, exclude_set, rk_ref_tags; prob_choice)
-        _push_solver_setup!(setups, mod, :Tsit5, exclude_set, rk_ref_tags; prob_choice)
-        _push_solver_setup!(setups, mod, :BS5, exclude_set, rk_tags; prob_choice)
-        _push_solver_setup!(setups, mod, :Vern6, exclude_set, rk_ref_tags; prob_choice)
-        if include_external
-            _push_solver_setup!(
-                setups, mod, :dopri5, exclude_set,
-                [:odeinterface, :explicit_rk, :nonstiff]; prob_choice,
-            )
-            sundials_mod = _resolve_symbol(mod, :Sundials)
-            if sundials_mod !== nothing && :ARKODE ∉ exclude_set
-                _push_solver_setup!(
-                    setups, mod, :ARKODE, exclude_set,
-                    [:sundials, :explicit_rk, :nonstiff];
-                    args = (sundials_mod.Explicit(),),
-                    kwargs = (etable = sundials_mod.DORMAND_PRINCE_7_4_5,),
-                    name = "ARKODE DP5",
-                    prob_choice,
-                )
-            end
-        end
-    end
-
-    if high_order
-        _push_solver_setup!(setups, mod, :DP8, exclude_set, rk_tags; prob_choice)
-        _push_solver_setup!(setups, mod, :Vern7, exclude_set, rk_ref_tags; prob_choice)
-        _push_solver_setup!(setups, mod, :Vern8, exclude_set, rk_tags; prob_choice)
-        _push_solver_setup!(setups, mod, :Vern9, exclude_set, rk_ref_tags; prob_choice)
-        if include_external
-            _push_solver_setup!(
-                setups, mod, :dop853, exclude_set,
-                [:odeinterface, :explicit_rk, :nonstiff]; prob_choice,
-            )
-            sundials_mod = _resolve_symbol(mod, :Sundials)
-            if sundials_mod !== nothing && :ARKODE ∉ exclude_set
-                _push_solver_setup!(
-                    setups, mod, :ARKODE, exclude_set,
-                    [:sundials, :explicit_rk, :nonstiff];
-                    args = (sundials_mod.Explicit(),),
-                    kwargs = (order = 6,),
-                    name = "ARKODE order 6",
-                    prob_choice,
-                )
-            end
-        end
-    end
-
-    if include_adams
-        _push_solver_setup!(setups, mod, :VCABM, exclude_set, adams_tags; prob_choice)
-        if include_external
-            _push_solver_setup!(
-                setups, mod, :CVODE_Adams, exclude_set,
-                [:sundials, :adams, :multistep, :nonstiff]; prob_choice,
-            )
-            _push_solver_setup!(
-                setups, mod, :lsoda, exclude_set,
-                [:lsoda, :multistep, :nonstiff]; prob_choice,
-            )
-            _push_solver_setup!(
-                setups, mod, :ddeabm, exclude_set,
-                [:odeinterface, :adams, :multistep, :nonstiff, :accepted_steps_unavailable];
-                prob_choice,
-            )
-        end
-    end
-
-    if include_extrapolation
-        _push_extrapolation_setups!(
-            setups, mod, exclude_set, extrap_tags;
-            prob_choice, tuning = include_extrapolation_tuning, tolerances = extrapolation_tolerances,
+        entry = Dict{Symbol, Any}(
+            :alg => ctor(; kwargs...),
+            :name => label,
+            :tags => copy(tags),
+            :lanes => lanes,
         )
-        if include_external
-            _push_solver_setup!(
-                setups, mod, :odex, exclude_set,
-                [:odeinterface, :extrapolation, :nonstiff]; prob_choice,
-            )
+        prob_choice !== nothing && (entry[:prob_choice] = prob_choice)
+        if tolerances !== nothing
+            entry[:abstols] = tolerances.abstols
+            entry[:reltols] = tolerances.reltols
         end
-    end
-
-    if include_irkgl
-        _push_solver_setup!(
-            setups, mod, :IRKGL16, exclude_set, irkgl_tags;
-            kwargs = (simd = false,), name = "IRKGL16", prob_choice,
-        )
-        _push_solver_setup!(
-            setups, mod, :IRKGL16, exclude_set, irkgl_simd_tags;
-            kwargs = (simd = true,), name = "IRKGL16 SIMD", prob_choice,
-        )
-    end
-
-    if include_sdc && :SDC ∉ exclude_set
-        sweeper_mod = _resolve_symbol(mod, :SDCSweeper)
-        if sweeper_mod !== nothing
-            _push_solver_setup!(
-                setups, mod, :SDC, exclude_set,
-                [:order_5, :adaptive, :explicit, :ordinarydiffeq, :sdc, :split, :nonstiff];
-                kwargs = (sweeper = sweeper_mod.FE, num_nodes = 4, num_sweeps = 4),
-                name = "SDC-FE (4 nodes, 4 sweeps)",
-                prob_choice,
-                auto_tags = false,
-            )
-            _push_solver_setup!(
-                setups, mod, :SDC, exclude_set,
-                [:order_7, :adaptive, :explicit, :ordinarydiffeq, :sdc, :split, :nonstiff];
-                kwargs = (sweeper = sweeper_mod.FE, num_nodes = 4, num_sweeps = 7),
-                name = "SDC-FE (4 nodes, 7 sweeps)",
-                prob_choice,
-                auto_tags = false,
-            )
-        end
-    end
-
-    if static_prob_choice !== nothing
-        if low_order
-            _push_solver_setup!(
-                setups, mod, :Tsit5, exclude_set, [rk_tags..., :static];
-                name = "Tsit5 Static", prob_choice = static_prob_choice,
-            )
-            _push_solver_setup!(
-                setups, mod, :Vern6, exclude_set, [rk_tags..., :static];
-                name = "Vern6 Static", prob_choice = static_prob_choice,
-            )
-        end
-        if high_order
-            _push_solver_setup!(
-                setups, mod, :Vern7, exclude_set, [rk_tags..., :static];
-                name = "Vern7 Static", prob_choice = static_prob_choice,
-            )
-            _push_solver_setup!(
-                setups, mod, :Vern8, exclude_set, [rk_tags..., :static];
-                name = "Vern8 Static", prob_choice = static_prob_choice,
-            )
-            _push_solver_setup!(
-                setups, mod, :Vern9, exclude_set, [rk_tags..., :static];
-                name = "Vern9 Static", prob_choice = static_prob_choice,
-            )
-        end
-        if include_adams
-            _push_solver_setup!(
-                setups, mod, :VCABM, exclude_set, [adams_tags..., :static];
-                name = "VCABM Static", prob_choice = static_prob_choice,
-            )
-        end
-        if include_simd && !dense
-            for sym in (:MER5v2, :MER6v2, :RK6v4)
-                _push_solver_setup!(
-                    setups, mod, sym, exclude_set, [simd_rk_tags..., :static];
-                    name = "$(sym) Static", prob_choice = static_prob_choice,
-                )
-            end
-        end
-    end
-
-    for entry in extra
         push!(setups, entry)
     end
     return setups
@@ -456,6 +251,12 @@ function _format_family_heading(tag::Symbol)
         :stabilized_rk => "Stabilized Runge-Kutta",
     )
     return get(labels, tag, replace(titlecase(string(tag)), "_" => " "))
+end
+
+function _format_lane_heading(lane::Symbol)
+    lane === :endpoint && return "Endpoint Error Suite"
+    lane === :dense_output && return "Dense Interpolation Suite"
+    return replace(titlecase(string(lane)), "_" => " ")
 end
 
 """
@@ -510,6 +311,33 @@ function render_workprecision_suite(
     end
 
     return views
+end
+
+"""
+    render_workprecision_report(report, error_floor; show_exclusions = true, kwargs...)
+
+Render each lane in a `DiffEqDevTools.BenchmarkReport` via [`render_workprecision_suite`](@ref),
+followed by the report's candidate exclusion summary when `show_exclusions = true`.
+"""
+function render_workprecision_report(
+        report, error_floor;
+        show_exclusions::Bool = true,
+        kwargs...,
+    )
+    all_views = Dict{Symbol, Any}()
+    for lane in report.lane_order
+        wp_set = report.lanes[lane]
+        display_markdown("## $(_format_lane_heading(lane))")
+        all_views[lane] = render_workprecision_suite(wp_set, error_floor; kwargs...)
+    end
+    if show_exclusions && !isempty(report.skipped)
+        devtools = parentmodule(typeof(report))
+        if isdefined(devtools, :exclusion_table)
+            display_markdown("## Skipped / Unavailable Candidates")
+            display_markdown(devtools.exclusion_table(report))
+        end
+    end
+    return all_views
 end
 
 function assert_work_table_markdown_fixture()

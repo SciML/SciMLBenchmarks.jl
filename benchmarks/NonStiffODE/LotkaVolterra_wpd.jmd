@@ -32,7 +32,6 @@ sol_endpoint = solve(prob, Vern7(), abstol = 1/10^14, reltol = 1/10^14,
     save_everystep = false, dense = false)
 sol2_endpoint = solve(probstatic, Vern7(), abstol = 1/10^14, reltol = 1/10^14,
     save_everystep = false, dense = false)
-probs = [prob, probstatic]
 test_sol_dense = [sol, sol2]
 test_sol = [sol_endpoint, sol2_endpoint];
 using Plots;
@@ -46,52 +45,46 @@ const LOTKA_VOLTERRA_ERROR_FLOOR = 1.0e-14
 plot(sol)
 ```
 
-## Endpoint Error Suite
-
-The canonical `nonstiff_ode_setups` suite benchmarks explicit Runge-Kutta,
-static-array, SIMD, Adams-Bashforth-Moulton, extrapolation, `IRKGL16`, and
-external wrappers in one run and slices the results via `DiffEqDevTools.autoplot`.
-The extrapolation tuning comparison sweeps equal absolute and relative
-tolerances from `1e-8` through `1e-13`.
+The endpoint and dense interpolation suites are generated automatically via
+`DiffEqDevTools.autobenchmark` with `NonstiffODE` (discovering loaded
+explicit Runge-Kutta, static-array, SIMD, Adams-Bashforth-Moulton,
+extrapolation, `IRKGL16`, and external wrappers from co-located
+`SciMLBase.alg_spec` metadata) and sliced with `DiffEqDevTools.autoplot`.
+The endpoint-only extrapolation tuning comparison sweeps equal absolute and
+relative tolerances from `1e-8` through `1e-13`. For dense output on this
+periodic problem, continuous $L^2$ error tests each method's interpolant;
+`IRKGL16` suffers because the pinned IRKGaussLegendre release falls back to
+linear interpolation between steps (dense output is being added upstream in
+[IRKGaussLegendre.jl#150](https://github.com/SciML/IRKGaussLegendre.jl/pull/150)).
 
 ```julia
 extrapolation_tols = 1.0 ./ 10.0 .^ (8:13)
-setups = nonstiff_ode_setups(
-    @__MODULE__; static_prob_choice = 2, include_simd = true,
-    include_extrapolation_tuning = true,
-    extrapolation_tolerances = (abstols = extrapolation_tols, reltols = extrapolation_tols),
+profile = NonstiffODE(
+    coverage = :comprehensive,
+    outputs = (:endpoint, :dense),
+    external = :available,
+    include_static = true,
+    include_simd = true,
+    abstols = abstols,
+    reltols = reltols,
+    maxiters = 10000,
+    numruns = 100,
 )
-wp = WorkPrecisionSet(
-    probs, abstols, reltols, setups;
-    appxsol = test_sol, error_estimates = [:final],
-    save_everystep = false, verbose = SciMLLogging.None(),
-    maxiters = 10000, numruns = 100,
+report = autobenchmark(
+    prob, profile;
+    static_prob = probstatic,
+    reference = test_sol,
+    dense_reference = test_sol_dense,
+    extra_setups = extrapolation_tuning_setups(
+        @__MODULE__;
+        tolerances = (abstols = extrapolation_tols, reltols = extrapolation_tols),
+    ),
+    env = @__MODULE__,
+    problem_name = "LotkaVolterra",
+    verbose = SciMLLogging.None(),
 )
-render_workprecision_suite(
-    wp, LOTKA_VOLTERRA_ERROR_FLOOR;
-    plot_fn = (s; kwargs...) -> display(plot(s; kwargs...)),
-)
-```
-
-## Dense Interpolation Suite
-
-Since the problem is periodic, continuous $L^2$ error throughout the trajectory
-tests the quality of each method's dense interpolant. `IRKGL16` suffers when
-measuring interpolations because the pinned IRKGaussLegendre release falls back
-to linear interpolation between steps, whereas the Verner and Runge-Kutta
-methods retain high-order interpolants. Dense output for `IRKGL16` is being
-added upstream in [IRKGaussLegendre.jl#150](https://github.com/SciML/IRKGaussLegendre.jl/pull/150).
-
-```julia
-dense_setups = nonstiff_ode_setups(@__MODULE__; dense = true, static_prob_choice = 2)
-wp_dense = WorkPrecisionSet(
-    probs, abstols, reltols, dense_setups;
-    appxsol = test_sol_dense, error_estimates = [:final, :l2, :L2],
-    error_estimate = :L2, dense = true, verbose = SciMLLogging.None(),
-    maxiters = 10000, numruns = 100,
-)
-render_workprecision_suite(
-    wp_dense, LOTKA_VOLTERRA_ERROR_FLOOR;
+render_workprecision_report(
+    report, LOTKA_VOLTERRA_ERROR_FLOOR;
     plot_fn = (s; kwargs...) -> display(plot(s; kwargs...)),
 )
 ```
@@ -106,3 +99,4 @@ and the gap is largest when measuring dense interpolation accuracy.
 using SciMLBenchmarks
 SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder], WEAVE_ARGS[:file])
 ```
+
