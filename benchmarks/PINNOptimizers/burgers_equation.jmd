@@ -12,14 +12,26 @@ science-guided AI techniques.
 ## Setup
 
 ```julia
-using NeuralPDE, ModelingToolkit, Optimization, OptimizationOptimJL
+using NeuralPDE, Integrals, ModelingToolkit, Optimization, OptimizationOptimJL
 using Lux, Plots, OptimizationOptimisers
 import DomainSets: Interval, infimum, supremum
-using CUDA, LuxCUDA, ComponentArrays, Random
+import Zygote
+using ADTypes: AutoZygote
+using SymbolicIndexingInterface: getp
+using CUDA, LuxCUDA
 
 @assert CUDA.functional() "This benchmark requires a functional CUDA GPU"
 println("GPU: ", CUDA.name(CUDA.device()))
 const gpud = gpu_device()
+
+# Move the network parameters, collocation points and quadrature weights to the GPU
+function to_gpu(prob)
+    data = Pair[]
+    for block in pinn_metadata(prob).blocks, key in (block.xs, block.w)
+        key === nothing || push!(data, key => gpud(getp(prob, key)(prob)))
+    end
+    return remake(prob; u0 = gpud(prob.u0), p = data)
+end
 ```
 
 ```julia
@@ -61,30 +73,16 @@ function burgers(strategy, minimizer)
         t ∈ Interval(0.0, t_max)]
 
     chain = Lux.Chain(Lux.Dense(2, 16, tanh), Lux.Dense(16, 16, tanh), Lux.Dense(16, 1))
-    # NeuralPDE trains on the device of init_params
-    ps = Lux.setup(Random.default_rng(), chain)[1] |> ComponentArray |> gpud .|> Float64
-    discretization = PhysicsInformedNN(chain, strategy; init_params = ps)
+    discretization = PhysicsInformedNN(chain, strategy)
 
     indvars = [x, t]   # physically independent variables
-    depvars = [u]      # dependent (target) variable
+    depvars = [u(x, t)]      # dependent (target) variable
 
     dim = length(domains)
 
     losses = []
     error = []
     times = []
-
-    dx_err = 0.00005
-
-    error_strategy = GridTraining(dx_err)
-
-    discretization_ = PhysicsInformedNN(chain, error_strategy; init_params = ps)
-    @named pde_system_ = PDESystem(eq, bcs, domains, indvars, depvars)
-    prob_ = discretize(pde_system_, discretization_)
-
-    function loss_function__(θ)
-        return prob_.f.f(θ, nothing)
-    end
 
     cb = function (p, l)
         timeCounter = 0.0
@@ -101,21 +99,19 @@ function burgers(strategy, minimizer)
     end
 
     @named pde_system = PDESystem(eq, bcs, domains, indvars, depvars)
-    prob = discretize(pde_system, discretization)
+    prob = to_gpu(discretize(pde_system, discretization; adtype = AutoZygote()))
 
     startTime = time_ns() # Fix initial time (t=0) before starting the training
 
     if minimizer == "both"
         res = Optimization.solve(prob, ADAM(); callback = cb, maxiters = 5)
-        prob = remake(prob, u0 = res.minimizer)
+        prob = remake(prob, u0 = res.original_sol.u)
         res = Optimization.solve(prob, BFGS(); callback = cb, maxiters = 15)
     else
         res = Optimization.solve(prob, minimizer; callback = cb, maxiters = 500)
     end
 
-    phi = discretization.phi
-
-    params = res.minimizer
+    params = Array(res.original_sol.u)
 
     return [error, params, times, losses]
 end
@@ -127,7 +123,7 @@ end
 # Settings:
 #maxIters = [(0,0,0,0,0,0,20000),(300,300,300,300,300,300,300)] #iters
 
-strategies = [NeuralPDE.QuadratureTraining()]
+strategies = [NeuralPDE.QuadratureTraining(quadrature_alg = GaussLegendre(n = 20))]
 
 strategies_short_name = ["QuadratureTraining"]
 

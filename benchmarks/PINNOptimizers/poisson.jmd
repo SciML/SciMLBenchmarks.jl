@@ -12,19 +12,31 @@ science-guided AI techniques.
 ## Setup Code
 
 ```julia
-using NeuralPDE, ModelingToolkit, Optimization, OptimizationOptimJL
+using NeuralPDE, Integrals, ModelingToolkit, Optimization, OptimizationOptimJL
 using Lux, Plots, OptimizationOptimisers
 import DomainSets: Interval, infimum, supremum
-using CUDA, LuxCUDA, ComponentArrays, Random
+import Zygote
+using ADTypes: AutoZygote
+using SymbolicIndexingInterface: getp
+using CUDA, LuxCUDA
 
 @assert CUDA.functional() "This benchmark requires a functional CUDA GPU"
 println("GPU: ", CUDA.name(CUDA.device()))
 const gpud = gpu_device()
+
+# Move the network parameters, collocation points and quadrature weights to the GPU
+function to_gpu(prob)
+    data = Pair[]
+    for block in pinn_metadata(prob).blocks, key in (block.xs, block.w)
+        key === nothing || push!(data, key => gpud(getp(prob, key)(prob)))
+    end
+    return remake(prob; u0 = gpud(prob.u0), p = data)
+end
 ```
 
 ```julia
 function solve(opt)
-    strategy = QuadratureTraining()
+    strategy = QuadratureTraining(quadrature_alg = GaussLegendre(n = 20))
 
     @parameters x y
     @variables u(..)
@@ -44,10 +56,8 @@ function solve(opt)
     # Neural network
     dim = 2 # number of dimensions
     chain = Lux.Chain(Lux.Dense(dim, 16, tanh), Lux.Dense(16, 16, tanh), Lux.Dense(16, 1))
-    # NeuralPDE trains on the device of init_params
-    ps = Lux.setup(Random.default_rng(), chain)[1] |> ComponentArray |> gpud .|> Float64
 
-    discretization = PhysicsInformedNN(chain, strategy; init_params = ps)
+    discretization = PhysicsInformedNN(chain, strategy)
 
     indvars = [x, y]   #physically independent variables
     depvars = [u(x, y)]       #dependent (target) variable
@@ -68,11 +78,11 @@ function solve(opt)
     end
 
     @named pde_system = PDESystem(eq, bcs, domains, indvars, depvars)
-    prob = discretize(pde_system, discretization)
+    prob = to_gpu(discretize(pde_system, discretization; adtype = AutoZygote()))
 
     if opt == "both"
         res = Optimization.solve(prob, ADAM(); callback = cb, maxiters = 50)
-        prob = remake(prob, u0 = res.minimizer)
+        prob = remake(prob, u0 = res.original_sol.u)
         res = Optimization.solve(prob, BFGS(); callback = cb, maxiters = 150)
     else
         res = Optimization.solve(prob, opt; callback = cb, maxiters = 200)

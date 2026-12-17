@@ -12,19 +12,31 @@ science-guided AI techniques.
 ## Setup
 
 ```julia
-using NeuralPDE, ModelingToolkit, Optimization, OptimizationOptimJL
+using NeuralPDE, Integrals, ModelingToolkit, Optimization, OptimizationOptimJL
 using Lux, Plots, OptimizationOptimisers
 import DomainSets: Interval, infimum, supremum
-using CUDA, LuxCUDA, ComponentArrays, Random
+import Zygote
+using ADTypes: AutoZygote
+using SymbolicIndexingInterface: getp
+using CUDA, LuxCUDA
 
 @assert CUDA.functional() "This benchmark requires a functional CUDA GPU"
 println("GPU: ", CUDA.name(CUDA.device()))
 const gpud = gpu_device()
+
+# Move the network parameters, collocation points and quadrature weights to the GPU
+function to_gpu(prob)
+    data = Pair[]
+    for block in pinn_metadata(prob).blocks, key in (block.xs, block.w)
+        key === nothing || push!(data, key => gpud(getp(prob, key)(prob)))
+    end
+    return remake(prob; u0 = gpud(prob.u0), p = data)
+end
 ```
 
 ```julia
 function solve(opt)
-    strategy = QuadratureTraining()
+    strategy = QuadratureTraining(quadrature_alg = GaussLegendre(n = 5))
 
     ##  DECLARATIONS
     @parameters t x1 x2 x3 x4
@@ -92,13 +104,12 @@ function solve(opt)
     n = 20   #neuron number
 
     chain = Lux.Chain(Lux.Dense(5, n, tanh), Lux.Dense(n, n, tanh), Lux.Dense(n, 1))   #Neural network from OptimizationFlux library
-    # NeuralPDE trains on the device of init_params
-    ps = Lux.setup(Random.default_rng(), chain)[1] |> ComponentArray |> gpud .|> Float64
 
-    discretization = PhysicsInformedNN(chain, strategy; init_params = ps)
+    discretization = PhysicsInformedNN(chain, strategy;
+        eval_points = 11)  # per variable; the default 100 is too many in 5D
 
     indvars = [t, x1, x2, x3, x4]   #physically independent variables
-    depvars = [u]       #dependent (target) variable
+    depvars = [u(t, x1, x2, x3, x4)]       #dependent (target) variable
 
     loss = []
     initial_time = 0
@@ -116,11 +127,11 @@ function solve(opt)
     end
 
     @named pde_system = PDESystem(eq, bcs, domains, indvars, depvars)
-    prob = discretize(pde_system, discretization)
+    prob = to_gpu(discretize(pde_system, discretization; adtype = AutoZygote()))
 
     if opt == "both"
         res = Optimization.solve(prob, ADAM(); callback = cb, maxiters = 50)
-        prob = remake(prob, u0 = res.minimizer)
+        prob = remake(prob, u0 = res.original_sol.u)
         res = Optimization.solve(prob, BFGS(); callback = cb, maxiters = 150)
     else
         res = Optimization.solve(prob, opt; callback = cb, maxiters = 200)
