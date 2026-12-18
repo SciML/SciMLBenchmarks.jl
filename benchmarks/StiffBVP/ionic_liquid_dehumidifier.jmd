@@ -293,7 +293,7 @@ sol = solve(prob, RadauIIa7(nested_nlsolve = true, nested_nlsolve_kwargs = (; ab
 testsol = TestSolution(sol)
 wp_set = WorkPrecisionSet(prob, abstols, reltols, getfield.(solvers_all, :solver);
     names = getfield.(solvers_all, :name), appxsol = testsol, maxiters = Int(1e4),
-    error_estimate = :l∞)
+    error_estimate = :final)
 ```
 
 Plot the results.
@@ -314,7 +314,7 @@ fig = begin
         fig = Figure(; size = (WIDTH, HEIGHT))
         ax = Axis(fig[1, 1], ylabel = L"Time $\mathbf{(s)}$",
             xlabelsize = 22, ylabelsize = 22,
-            xlabel = L"Error: $\mathbf{||f(u^\ast)||_\infty}$",
+            xlabel = L"Final-time error",
             xscale = log10, yscale = log10, xtickwidth = STROKEWIDTH,
             ytickwidth = STROKEWIDTH, spinewidth = STROKEWIDTH,
             xticklabelsize = 20, yticklabelsize = 20)
@@ -325,7 +325,7 @@ fig = begin
 
         for (i, (wp, solver)) in enumerate(zip(wp_set.wps[idxs], solvers_all[idxs]))
             (; name, times, errors) = wp
-            errors = [err.l∞ for err in errors]
+            errors = [err.final for err in errors]
             l = lines!(ax, errors, times; linestyle = LINESTYLES[solver.pkg], label = name,
                 linewidth = 5, color = colors[i])
             sc = scatter!(
@@ -351,7 +351,7 @@ end
 ```
 
 ```julia, wrap = false
-wp_verdict(wp_set; estimate = :l∞)
+wp_verdict(wp_set)
 ```
 
 ```julia
