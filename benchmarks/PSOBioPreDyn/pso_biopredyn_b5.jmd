@@ -46,7 +46,7 @@ B5 benchmark, which documents their source.
 using Random, Statistics, Printf, LinearAlgebra
 using StaticArrays, KernelAbstractions, CUDA, CairoMakie
 using Optimization, OptimizationBBO, OptimizationNLopt, ParallelParticleSwarms
-using DiffEqGPU, OrdinaryDiffEqRosenbrock
+using DiffEqGPU, OrdinaryDiffEqRosenbrock, LeastSquaresOptim, ForwardDiff
 CairoMakie.activate!()
 const SciMLBase = Optimization.SciMLBase
 const DiffEqBase = DiffEqGPU.DiffEqBase
@@ -67,8 +67,9 @@ const MAXSTEPS = 10_000         # a solve not done after this many steps gets co
 const NUM_PARTICLES = 50_000    # GPU swarms
 const SERIAL_PARTICLES = 64     # CPU swarm
 const CHUNK = 1                # GPU swarm iterations between clock checks
+const NSTARTS = 196             # HybridPSO: Levenberg–Marquardt starts
 
-@printf "GPU: %s, %.0f GiB\n" CUDA.name(CUDA.device()) CUDA.totalmem(CUDA.device()) / 2^30
+@printf "GPU: %s, %.0f GiB; CPU threads: %d\n" CUDA.name(CUDA.device()) CUDA.totalmem(CUDA.device()) / 2^30 Threads.nthreads()
 
 ```
 
@@ -445,7 +446,8 @@ struct ExperimentRHS{C}
 end
 @inline (f::ExperimentRHS)(u, p, t) = b5_rhs(u, p, f.c)
 
-@noinline function experiment_cost(p, y0, c, obs)
+# With `r`, also stores the experiment's 90 weighted residuals in it.
+@noinline function experiment_cost(p, y0, c, obs, r = nothing)
     T = eltype(p)
     integ = DiffEqGPU.init(
         GPUTsit5(), SciMLBase.ODEFunction{false}(ExperimentRHS(c)), false,
@@ -457,7 +459,9 @@ end
         integ.dtnew < DTMIN && break
         DiffEqGPU.step!(integ, nothing, nothing)
         while k <= 15 && 2k <= integ.t
-            s += sum(abs2, (observed(integ(T(2k))) - obs[k]) / T(0.05))
+            d = (observed(integ(T(2k))) - obs[k]) / T(0.05)
+            r === nothing || (r[(6k - 5):6k] .= d)
+            s += sum(abs2, d)
             k += 1
         end
         k > 15 && return s
@@ -481,7 +485,18 @@ const b5_cost = B5Cost(
         ), 10
     )
 )
-const LB, UB = SVector{86}(p_lower), SVector{86}(p_upper);
+const LB, UB = SVector{86}(p_lower), SVector{86}(p_upper)
+
+# The residuals of `b5_cost`, for Levenberg–Marquardt; the experiments are solved in parallel,
+# and a failed solve gets residuals of `1e10`.
+function b5_residuals!(r, p)
+    q = SVector{86}(p)
+    Threads.@threads for e in 1:10
+        re = view(r, (90e - 89):90e)
+        isfinite(experiment_cost(q, b5_cost.exps[e]..., re)) || (re .= 1.0e10)
+    end
+    return r
+end;
 ```
 
 Check: the `GPUTsit5` cost against the CPU `Rodas5P` at tight tolerances
@@ -529,11 +544,21 @@ uniform samples in it. The GPU swarms advance `CHUNK` iterations at a time, with
 read in between. An error in any run, other than the deadline stop of `SerialPSO`, fails
 the build.
 
-The two GPU swarms use the same `NUM_PARTICLES`, so they differ only in their update rule.
+All GPU swarms use the same `NUM_PARTICLES`, so they differ only in their update rule.
 `SerialPSO` runs on the CPU, where each particle costs one evaluation of the cost (ten ODE
 solves) per iteration, so it uses `SERIAL_PARTICLES`: with as many particles as the GPU
 swarms, one iteration would take `NUM_PARTICLES` times the CPU evaluation time printed above,
-tens of minutes, so it would complete only a few iterations within the budget.
+over ten minutes, so it would complete only a few iterations within the budget.
+
+`HybridPSO` runs `SyncPSOKernel` with competitive learning (Cheng and Jin 2015) for half
+the budget and then Levenberg–Marquardt (LeastSquaresOptim.jl) for the rest, like eSS, which
+combines scatter search with local solvers. In competitive learning particles meet in random
+pairs, and the loser learns from the winner and, with weight `φ`, from the swarm mean, so the
+swarm stays spread over many valleys instead of following one global best. It uses the
+package default `φ = 0.05`, not tuned here. Levenberg–Marquardt works on the 900 residuals of
+the cost and their Jacobian (ForwardDiff), and starts from the `NSTARTS` best personal bests
+at once, one task per start on the CPU threads; the row records the best cost over all
+starts. Its `at half` is the swarm alone.
 
 ```julia
 # A run's history: (seconds since its start, best cost so far) at every improvement.
@@ -582,13 +607,46 @@ function advance!(cache, h, t0)
     return record!(h, t0, sol.objective)
 end
 
-# Always runs one chunk, so the warm-up compiles the update kernel.
+# Always runs one chunk, so the warm-up compiles the update kernel. Returns the swarm.
 function run_swarm(opt, h, t0, budget)
     cache = SciMLBase.init(pso_problem(b5_cost), opt)
     while true
         advance!(cache, h, t0)
-        time() - t0 < budget || return nothing
+        time() - t0 < budget || return cache
     end
+end
+
+# The `n` best personal bests of a swarm.
+best_starts(cache, n) = [p.best_position for p in partialsort(Array(cache.particles), 1:n; by = p -> p.best_cost)]
+
+# Levenberg–Marquardt from `x0` until it converges or the budget has passed. The clock is read after each
+# Jacobian, so the warm-up compiles it.
+function run_lm(x0, h, t0, budget)
+    f!(r, x) = (b5_residuals!(r, x); record!(h, t0, sum(abs2, r)); r)
+    function g!(J, x)
+        ForwardDiff.jacobian!(J, b5_residuals!, similar(x, N_RESIDUALS), x)
+        time() - t0 > budget && throw(Stop())
+        return J
+    end
+    prob = LeastSquaresProblem(x = Vector(x0), f! = f!, g! = g!, output_length = N_RESIDUALS)
+    try
+        optimize!(prob, LevenbergMarquardt(); lower = p_lower, upper = p_upper, iterations = 10^6)
+    catch e
+        e isa Stop || rethrow()
+    end
+    return nothing
+end
+
+# Levenberg–Marquardt from every start in parallel; `h` gets the best cost over all of them.
+function run_lm_starts(starts, h, t0, budget)
+    hs = [History() for _ in starts]
+    @sync for (x, hk) in zip(starts, hs)
+        Threads.@spawn run_lm(x, hk, t0, budget)
+    end
+    for (t, v) in sort!(reduce(vcat, hs))
+        (isempty(h) || v < h[end][2]) && push!(h, (t, v))
+    end
+    return nothing
 end
 
 # label => runner(history, start time, budget)
@@ -598,6 +656,10 @@ const METHODS = [
     "SerialPSO" => (h, t0, b) -> run_serial(h, t0, b),
     "BBO_adaptive_de_rand_1_bin" => (h, t0, b) -> run_baseline(BBO_adaptive_de_rand_1_bin(), h, t0, b),
     "NLopt.GN_CRS2_LM()" => (h, t0, b) -> run_baseline(NLopt.GN_CRS2_LM(), h, t0, b),
+    "HybridPSO" => (h, t0, b) -> run_lm_starts(
+        best_starts(run_swarm(SyncPSOKernel(NUM_PARTICLES; backend = BACKEND, competitive = true), h, t0, b / 2), NSTARTS),
+        h, t0, b
+    ),
 ]
 const LABELS = first.(METHODS)
 ```
@@ -628,23 +690,23 @@ end
 
 ## Results
 
-Per optimizer: the best cost after `BUDGET` seconds in each run (median and best), the
-median at half the budget (close to the final median if the optimizer had stopped
-improving), how many runs reached the eSS reference `J_REF` within `BUDGET`, and their median
-time to reach it.
+Per optimizer: the best cost after `BUDGET` seconds in each run (`median` and `best`), the
+median at half the budget (`at half`, close to the final median if the optimizer had stopped
+improving), how many runs reached the eSS reference `J_REF` within `BUDGET` (`≤ J_REF`), and
+their median time to reach it (`time`).
 
 ```julia
-@printf "%-28s %14s %14s %16s %10s %14s\n" "optimizer" "median best" "best" "median at half" "≤ J_REF" "median time"
+@printf "%-31s %8s %8s %8s %8s %9s\n" "optimizer" "median" "best" "at half" "≤ J_REF" "time"
 for l in sort(LABELS; by = l -> median(best_at.(histories[l], BUDGET)))
     b = best_at.(histories[l], BUDGET)
     t = filter(isfinite, time_to.(histories[l], J_REF))
-    @printf "%-28s %14.1f %14.1f %16.1f %7d/%-2d %14s\n" l median(b) minimum(b) median(best_at.(histories[l], BUDGET / 2)) length(t) NRUNS (isempty(t) ? "never" : @sprintf("%.1f s", median(t)))
+    @printf "%-31s %8.1f %8.1f %8.1f %5d/%-2d %9s\n" l median(b) minimum(b) median(best_at.(histories[l], BUDGET / 2)) length(t) NRUNS (isempty(t) ? "never" : @sprintf("%.1f s", median(t)))
 end
 ```
 
 ## Best cost vs. wall-clock time
 
-One line per optimizer: its median run. Lower is better; the dashed line is the eSS
+One line per optimizer: its median run. Lower is better; the dotted line is the eSS
 reference. The time axis is logarithmic, to show both the first seconds and the end of the
 hour.
 
@@ -663,9 +725,9 @@ function plot_histories()
         isempty(hs) && continue
         h = hs[sortperm(best_at.(hs, BUDGET))[cld(end, 2)]]   # median run
         ts, vs = [first.(h); BUDGET], [last.(h); last(h)[2]]
-        stairs!(ax, ts, vs; step = :post, color = colors[mod1(i, end)], label = l)
+        stairs!(ax, ts, vs; step = :post, color = colors[i], label = l)
     end
-    hlines!(ax, [J_REF]; color = :black, linestyle = :dash, label = "eSS reference (J = 3072.5)")
+    hlines!(ax, [J_REF]; color = :black, linestyle = :dot, label = "eSS reference (J = 3072.5)")
     Legend(fig[1, 2], ax; framevisible = false, merge = true)
     return fig
 end
@@ -678,6 +740,8 @@ plot_histories()
   A. Crombach, J. Saez-Rodriguez, K. Mauch, E. Balsa-Canto, P. Mendes, J. Jaeger and
   J. R. Banga, "BioPreDyn-bench: a suite of benchmark problems for dynamic modelling in
   systems biology," *BMC Systems Biology* 9, 8 (2015).
+- R. Cheng and Y. Jin, "A Competitive Swarm Optimizer for Large Scale Optimization,"
+  *IEEE Transactions on Cybernetics* 45, 191–204 (2015).
 - Utkarsh, V. Dixit, J. Samaroo, A. Pal, A. Edelman, and C. Rackauckas, "Efficient
   GPU-Accelerated Global Optimization for Inverse Problems," ICLR 2024 Workshop on
   AI4DiffEqtnsInSci (2024).
