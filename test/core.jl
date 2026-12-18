@@ -1,5 +1,7 @@
 using SciMLBenchmarks
 using Test
+using Libdl: dlpath
+using Weave: tangle
 
 include("footer_legacy.jl")
 
@@ -12,15 +14,207 @@ end
     setup = joinpath(
         dirname(@__DIR__), "benchmarks", "MultiLanguage", "setup.sh"
     )
-    mktemp() do environment_file, io
-        close(io)
-        run(setenv(`bash $setup`, "BENCHMARK_ENV_FILE" => environment_file))
-        @test read(environment_file, String) ==
-            "export PYTHON=\"\"\n" *
-            "export R_HOME=\"*\"\n" *
-            "export CONDA_JL_HOME=\"\${CONDA_JL_HOME:-\${HOME}/.julia/conda/SciMLBenchmarks/MultiLanguage}\"\n" *
-            "export LD_LIBRARY_PATH=\"\${CONDA_JL_HOME}/lib\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}\"\n"
+    mktempdir() do root
+        dir = mkpath(joinpath(root, "builds"))
+        if Sys.islinux()
+            alias = joinpath(root, "alias")
+            symlink(dir, alias)
+            dir = alias
+        end
+        bench = mkpath(joinpath(dir, "benchmark"))
+        setup_copy = cp(setup, joinpath(bench, "setup.sh"))
+        shared_depot = joinpath(dir, "shared")
+        artifact = mkpath(joinpath(dir, "site-artifact"))
+        hash = repeat("1", 40)
+        overrides = mkpath(joinpath(shared_depot, "artifacts"))
+        write(joinpath(overrides, "Overrides.toml"), "$hash = \"$(escape_string(artifact))\"\n")
+        conda_uuid = "38a46c69-8dd1-465a-85c3-49213845dce2"
+        registry = mkpath(joinpath(shared_depot, "registries", "Fixture"))
+        write(
+            joinpath(registry, "Registry.toml"), """
+            name = "Fixture"
+            uuid = "74f52246-0cf2-4628-b2f4-88e272b81e87"
+            [packages]
+            $conda_uuid = {name = "Conda", path = "Conda"}
+            """
+        )
+        entry = mkpath(joinpath(registry, "Conda"))
+        write(joinpath(entry, "Package.toml"), "name = \"Conda\"\nuuid = \"$conda_uuid\"\n")
+        write(joinpath(entry, "Versions.toml"), "[\"1.0.0\"]\ngit-tree-sha1 = \"$hash\"\n")
+
+        slug = Base.version_slug(Base.UUID(conda_uuid), Base.SHA1(hash))
+        conda = joinpath(shared_depot, "packages", "Conda", slug)
+        deps = mkpath(joinpath(conda, "deps"))
+        src = mkpath(joinpath(conda, "src"))
+        artifacts_uuid = "56f22d72-fd6d-98f1-02f0-08ddc0907c33"
+        write(
+            joinpath(conda, "Project.toml"), """
+            name = "Conda"
+            uuid = "$conda_uuid"
+            version = "1.0.0"
+            [deps]
+            Artifacts = "$artifacts_uuid"
+            """
+        )
+        write(joinpath(src, "Conda.jl"), "module Conda\nadd(args...; kwargs...) = nothing\nend\n")
+        write(joinpath(bench, "Project.toml"), "[deps]\nConda = \"$conda_uuid\"\n")
+        write(
+            joinpath(bench, "Manifest.toml"), """
+            julia_version = "$VERSION"
+            manifest_format = "2.0"
+            [[deps.Artifacts]]
+            uuid = "$artifacts_uuid"
+            [[deps.Conda]]
+            deps = ["Artifacts"]
+            git-tree-sha1 = "$hash"
+            uuid = "$conda_uuid"
+            version = "1.0.0"
+            """
+        )
+        artifact_probe = raw"""
+        using Artifacts
+        @assert artifact_path(Base.SHA1(ENV["TEST_ARTIFACT_HASH"])) == ENV["TEST_ARTIFACT_PATH"]
+        """
+        write(
+            joinpath(deps, "build.jl"), artifact_probe * raw"""
+                write("conda-root", ENV["CONDA_JL_HOME"])
+                """
+        )
+        shared_config = joinpath(deps, "conda-root")
+        write(shared_config, "other-benchmark\n")
+
+        configure = raw"""
+        julia() { "$TEST_JULIA" --startup-file=no "$@"; }
+        source "$1"
+        """
+        inspect = raw"""
+        source "$1"
+        printf '%s\n' "$CONDA_JL_HOME" "$PYTHON" "$R_HOME"
+        "$TEST_JULIA" --startup-file=no --project="$2" -e "$3"
+        if [[ $(uname -s) == Linux ]]; then
+            [[ "$PATH" == "$CONDA_JL_HOME/bin:"* ]]
+            grep -F -- "$(realpath -- "$CONDA_JL_HOME/lib/libstdc++.so.6")" /proc/self/maps >/dev/null
+        fi
+        """
+        private_config = artifact_probe * raw"""
+            using Conda
+            source = pkgdir(Conda)
+            @assert source == joinpath(first(DEPOT_PATH), "packages", "Conda", basename(source))
+            println(readchomp(joinpath(source, "deps", "conda-root")))
+            """
+        separator = Sys.iswindows() ? ";" : ":"
+        env = Dict(
+            "JULIA_DEPOT_PATH" => shared_depot * separator, "PYTHON" => "existing",
+            "JULIA_LOAD_PATH" => "@" * separator * "@stdlib",
+            "TEST_JULIA" => joinpath(Sys.BINDIR, Base.julia_exename()),
+            "TEST_ARTIFACT_PATH" => artifact, "TEST_ARTIFACT_HASH" => hash,
+        )
+        builds = Tuple{String, String}[]
+        for name in ("first prefix", "second prefix")
+            prefix = joinpath(dir, name)
+            libstdcxx = joinpath(prefix, "lib", "libstdc++.so.6")
+            if Sys.islinux()
+                mkpath(dirname(libstdcxx))
+                cp(realpath(dlpath("libstdc++.so.6")), libstdcxx)
+            end
+            env_file = joinpath(dir, "$name.sh")
+            run(
+                addenv(
+                    `bash -ec $configure -- $setup_copy`, env...,
+                    "BENCHMARK_ENV_FILE" => env_file, "CONDA_JL_HOME" => prefix,
+                )
+            )
+            push!(builds, (prefix, env_file))
+        end
+        @test readchomp(shared_config) == "other-benchmark"
+        for (prefix, env_file) in builds
+            probe = addenv(`bash -ec $inspect -- $env_file $bench $private_config`, env)
+            output = IOBuffer()
+            @test success(pipeline(probe; stdout = output))
+            @test readlines(seekstart(output)) == [prefix, "", joinpath(prefix, "lib", "R"), prefix]
+        end
     end
+end
+
+@testset "MultiLanguage Windows interpreter paths" begin
+    setup = joinpath(dirname(@__DIR__), "benchmarks", "MultiLanguage", "setup.sh")
+    mktempdir() do dir
+        env_file = joinpath(dir, "exports.sh")
+        configure = raw"""
+        uname() { printf '%s\n' MINGW64_NT; }
+        cygpath() {
+            case "$1" in
+                -aw) printf 'C:\\%s\n' "${2##*/}" ;;
+                -u) printf '/c/conda/Library/bin\n' ;;
+            esac
+        }
+        julia() {
+            if [[ "$*" == *"join(DEPOT_PATH"* ]]; then
+                printf '%s' "$JULIA_DEPOT_PATH"
+                return
+            fi
+            [[ "$CONDA_JL_HOME" == 'C:\conda' ]] || return 1
+            [[ "$JULIA_DEPOT_PATH" == 'C:\depot;D:\runner-cache;E:\site-cache' ]] || return 1
+            if [[ "$*" == *Pkg.instantiate* ]]; then
+                [[ "$TEMP" == 'C:\tmp' ]]
+            else
+                [[ "$R_HOME" == 'C:\conda\lib\R' && "$PATH" == *:/c/conda/Library/bin ]]
+            fi
+        }
+        source "$1"
+        source "$BENCHMARK_ENV_FILE"
+        [[ "$JULIA_DEPOT_PATH" == 'C:\depot;D:\runner-cache;E:\site-cache' ]]
+        """
+        probe = addenv(
+            `bash -ec $configure -- $setup`, "BENCHMARK_ENV_FILE" => env_file,
+            "CONDA_JL_HOME" => "C:/conda", "JULIA_DEPOT_PATH" => raw"D:\runner-cache;E:\site-cache",
+        )
+        @test success(probe)
+    end
+end
+
+@testset "MultiLanguage work-precision SVG" begin
+    renderer = mktempdir() do output
+        page = joinpath(dirname(@__DIR__), "benchmarks", "MultiLanguage", "ode_wrapper_packages.jmd")
+        tangle(page; out_path = output)
+        script = only(readdir(output; join = true))
+        source = read(script, String)
+        _, next = Meta.parse(source, 1)
+        sandbox = Module(:PublishedBenchmark)
+        definition = SubString(source, 1, prevind(source, next))
+        return Base.include_string(sandbox, definition, script).WorkPrecisionSVG
+    end
+    curve(name, errors, times) =
+        (; name, error_estimate = :final, errors = (; final = errors), times)
+    wp = (;
+        error_estimate = :final,
+        wps = [
+            curve("A & <B>", [1.0e-4, 1.0e-3, 1.0e-2], [1.0e-1, 1.0e-2, 1.0e-3]),
+            curve("gap", [1.0e-4, 1.0e-3, NaN, 1.0e-2], [1.0e-2, 1.0e-2, NaN, 1.0e-2]),
+            curve("zero error", [0.0, 1.0e-3], [1.0e-2, 1.0e-2]),
+        ],
+    )
+    plot = Base.invokelatest(renderer, wp; title = "Test", colors = [:Red, :Blue, :Purple])
+    svg = Base.invokelatest(repr, MIME("image/svg+xml"), plot)
+    @test startswith(svg, "<svg ") && endswith(svg, "</svg>")
+    for label in ("A &amp; &lt;B&gt;", "gap", "zero error")
+        @test occursin("<title>$label</title>", svg)
+        @test occursin(">$label</text>", svg)
+    end
+
+    curves = [m[:d] for m in eachmatch(r"<path d=\"(?<d>[^\"]*)\" fill=\"none\" stroke=\"[A-Z]", svg)]
+    @test length(curves) == 3
+    coordinates(d) = [parse.(Float64, split(p, ",")) for p in split(d, r"[ML]"; keepempty = false)]
+    decades = coordinates(curves[1])
+    @test length(decades) == 3
+    @test decades[2] - decades[1] ≈ decades[3] - decades[2]
+    @test decades[1][1] < decades[2][1] && decades[1][2] < decades[2][2]
+    @test count(==('M'), curves[2]) == 2
+    @test coordinates(curves[3]) == [coordinates(curves[2])[2]]
+
+    @test_throws DimensionMismatch Base.invokelatest(
+        renderer, wp; title = "Test", colors = [:Red]
+    )
 end
 
 @testset "ModelingToolkit benchmark imports are declared" begin
