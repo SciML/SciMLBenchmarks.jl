@@ -60,8 +60,7 @@ const BACKEND = CUDABackend()
 const DIMENSIONS = (3, 5, 10)
 const NTRIALS = 10
 const Δf = 1.0e-6
-const NUM_PARTICLES = 50_000    # GPU swarm
-const HYBRID_PARTICLES = 25_000 # HybridPSO's swarm
+const NUM_PARTICLES = 50_000    # every GPU swarm, HybridPSO's included
 const SERIAL_PARTICLES = 512       # CPU swarm
 const RUN_LENGTH = round.(Int, 10 .^ LinRange(1, 4, 15))   # budget experiment
 const TIME_BUDGET = 6.0         # time-to-success: seconds per (function, trial), restarts included
@@ -86,8 +85,8 @@ The baselines use library defaults. `HybridPSO` runs its swarm and then up to
 `LOCAL_MAXITERS` L-BFGS iterations from the personal bests. Its swarm uses competitive learning (`competitive = true`:
 particles meet in random pairs and the loser learns from the winner and the swarm mean), and
 every particle also refines its personal best with a differential step from other personal
-bests (`refine = true`). It also uses its own particle count,
-`HYBRID_PARTICLES` = 25,000, against 50,000 for the swarm-only GPU methods.
+bests (`refine = true`). `SyncPSOKernel_competitive` is the same swarm without L-BFGS, so the
+two rows show what the local phase adds. All GPU swarms use `NUM_PARTICLES`.
 
 ```julia
 chain(t; isboxed = false) =
@@ -110,16 +109,16 @@ setup = Dict(
     "SerialPSO" => () -> SerialPSO(SERIAL_PARTICLES),
     "PSOKernel" => () -> PSOKernel(NUM_PARTICLES; backend = BACKEND, global_update = true),
     "SyncPSOKernel" => () -> SyncPSOKernel(NUM_PARTICLES; backend = BACKEND),
+    "SyncPSOKernel_competitive" => () -> SyncPSOKernel(NUM_PARTICLES; backend = BACKEND, competitive = true, refine = true),
     "HybridPSO_LBFGS" => () -> HybridPSO(
-        pso = SyncPSOKernel(HYBRID_PARTICLES; backend = BACKEND, competitive = true, refine = true);
+        pso = SyncPSOKernel(NUM_PARTICLES; backend = BACKEND, competitive = true, refine = true);
         backend = BACKEND
     ),
 )
 
 const LABELS = collect(keys(setup))
-const PSO_KEYS = Set(["SerialPSO", "PSOKernel", "SyncPSOKernel", "HybridPSO_LBFGS"])
-particles_of(algo) = algo == "SerialPSO" ? SERIAL_PARTICLES :
-    algo == "HybridPSO_LBFGS" ? HYBRID_PARTICLES : NUM_PARTICLES
+const PSO_KEYS = Set(["SerialPSO", "PSOKernel", "SyncPSOKernel", "SyncPSOKernel_competitive", "HybridPSO_LBFGS"])
+particles_of(algo) = algo == "SerialPSO" ? SERIAL_PARTICLES : NUM_PARTICLES
 ```
 
 ## PSO plumbing
@@ -394,7 +393,7 @@ plot_curves(xs, ys; kw...) = plot_curves(_ -> [], xs, ys; kw...)
 ### Success rate vs. iterations
 
 Higher and further left is better. One PSO iteration moves every particle (50,000 evaluations
-for the GPU swarms, 25,000 for `HybridPSO_LBFGS`); one Nelder-Mead step is a few evaluations, so this view favours parallel methods.
+for the GPU swarms); one Nelder-Mead step is a few evaluations, so this view favours parallel methods.
 `HybridPSO_LBFGS` also runs up to `LOCAL_MAXITERS` L-BFGS iterations after its swarm at every
 budget, which this axis does not count. Use the wall-clock plot for a like-for-like comparison.
 
