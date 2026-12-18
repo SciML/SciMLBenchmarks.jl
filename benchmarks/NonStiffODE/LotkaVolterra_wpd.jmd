@@ -53,9 +53,9 @@ extrapolation, `IRKGL16`, and external wrappers from co-located
 The endpoint-only extrapolation tuning comparison sweeps equal absolute and
 relative tolerances from `1e-8` through `1e-13`. For dense output on this
 periodic problem, continuous $L^2$ error tests each method's interpolant;
-`IRKGL16` suffers because the pinned IRKGaussLegendre release falls back to
-linear interpolation between steps (dense output is being added upstream in
-[IRKGaussLegendre.jl#150](https://github.com/SciML/IRKGaussLegendre.jl/pull/150)).
+`IRKGL16` is automatically excluded from the dense lane because the pinned
+`IRKGaussLegendre` release returns `dense = false` (dense output is being added
+upstream in [IRKGaussLegendre.jl#150](https://github.com/SciML/IRKGaussLegendre.jl/pull/150)).
 
 ```julia
 extrapolation_tols = 1.0 ./ 10.0 .^ (8:13)
@@ -106,8 +106,9 @@ render_workprecision_exclusions(report)
 ## Conclusion
 
 The OrdinaryDiffEq.jl explicit Runge-Kutta methods (especially with `StaticArrays`
-for small systems) outperform `dopri5`, `dop853`, and `IRKGL16` across tolerances,
-and the gap is largest when measuring dense interpolation accuracy.
+for small systems) outperform `dopri5`, `dop853`, and `IRKGL16` on endpoint
+work-precision across tolerances, and lead on dense interpolation accuracy where
+`IRKGL16` is excluded for lacking dense output.
 
 ```julia, echo = false
 using SciMLBenchmarks
