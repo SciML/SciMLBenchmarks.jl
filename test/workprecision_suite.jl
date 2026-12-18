@@ -64,20 +64,6 @@ end
     end
 end
 
-@testset "workprecision setup entries" begin
-    alg = MockSolverEnv.ExtrapolationMidpointDeuflhard(threading = true)
-    setup = SuiteHelperTest.workprecision_setup(
-        alg; name = "tuned", tags = [:extrapolation_tuning], prob_choice = 2,
-        abstols = [1.0e-8], reltols = [1.0e-8], maxiters = 10,
-    )
-    @test setup[:alg] === alg
-    @test setup[:name] == "tuned"
-    @test setup[:tags] == [:extrapolation_tuning]
-    @test setup[:prob_choice] == 2
-    @test setup[:abstols] == [1.0e-8] && setup[:reltols] == [1.0e-8]
-    @test setup[:maxiters] == 10
-    @test collect(keys(SuiteHelperTest.workprecision_setup(alg))) == [:alg]
-end
 
 @testset "fixed-step order with a partial final step" begin
     for (dts, accepted) in (([0.22, 0.11, 0.055], (5, 10, 19)), (prevfloat.([0.2, 0.1, 0.05]), (5, 10, 20)))
@@ -96,4 +82,80 @@ end
     SuiteHelperTest.assert_work_table_markdown_fixture()
     @test SuiteHelperTest._format_lane_heading(:endpoint) == "Endpoint Error Suite"
     @test SuiteHelperTest._format_lane_heading(:dense_output) == "Dense Interpolation Suite"
+end
+
+
+@testset "work_table_markdown pairs time and counters with best error" begin
+    wp = (
+        name = "TwoPoint",
+        prob = (tspan = (0.0, 1.0),),
+        times = [2.0, 4.0],
+        errors = (final = [0.1, 1.0e-4],),
+        tags = [:adaptive, :explicit_rk],
+        dts = nothing,
+        N = 2,
+        stats = [
+            (nf = 10, nf2 = 0, naccept = 3, nreject = 0),
+            (nf = 40, nf2 = 0, naccept = 12, nreject = 1),
+        ],
+    )
+    table = SuiteHelperTest.work_table_markdown([wp], 0.0)
+    lines = split(chomp(table), '\n')
+    @test occursin("| Time at best error (s) |", lines[1])
+    cols = strip.(split(lines[3], '|'; keepempty = false))
+    @test cols[6] == "0.0001"
+    @test cols[7] == "4"
+    @test cols[8] == "40"
+    @test cols[9] == "12"
+end
+
+module MockDevTools
+    struct MockWPSet
+        wps::Vector{Any}
+        error_estimate::Symbol
+    end
+    Base.getindex(s::MockWPSet, ::Colon) = s.wps
+    function autoplot(s::MockWPSet; kwargs...)
+        return Dict{String, Any}(
+            "best_of_families" => s,
+            "family_explicit_rk" => s,
+            "all" => s,
+        )
+    end
+    filter_by_tags(s::MockWPSet, tag::Symbol) = s
+end
+
+@testset "render_workprecision_report labels plot titles by lane and view" begin
+    wp = (
+        name = "Tsit5",
+        prob = (tspan = (0.0, 1.0),),
+        times = [0.1, 0.2],
+        errors = (final = [1.0e-4, 1.0e-8],),
+        tags = [:adaptive, :explicit_rk],
+        dts = nothing,
+        N = 2,
+        stats = [
+            (nf = 10, nf2 = 0, naccept = 3, nreject = 0),
+            (nf = 20, nf2 = 0, naccept = 6, nreject = 0),
+        ],
+    )
+    ep_set = MockDevTools.MockWPSet([wp], :final)
+    dense_set = MockDevTools.MockWPSet([wp], :final)
+    report = (
+        lane_order = [:endpoint, :dense_output],
+        lanes = Dict(:endpoint => ep_set, :dense_output => dense_set),
+        skipped = Any[],
+    )
+    titles = String[]
+    SuiteHelperTest.render_workprecision_report(
+        report, 0.0;
+        show_exclusions = false,
+        plot_fn = (_subset; title = "", kwargs...) -> push!(titles, title),
+    )
+    @test titles == [
+        "Endpoint Error Suite: Best of Families",
+        "Endpoint Error Suite: Family: Explicit Runge-Kutta",
+        "Dense Interpolation Suite: Best of Families",
+        "Dense Interpolation Suite: Family: Explicit Runge-Kutta",
+    ]
 end

@@ -180,38 +180,13 @@ function _resolve_symbol(mod::Module, sym::Symbol)
 end
 
 """
-    workprecision_setup(alg; name = nothing, tags = Symbol[], prob_choice = nothing,
-        kwargs...) -> Dict{Symbol, Any}
-
-Build one `WorkPrecisionSet` setup entry. `name` labels the series, `tags` are merged
-with the tags derived from the algorithm, `prob_choice` selects an array-valued problem,
-and remaining keywords are forwarded to the solver where `SciMLBase` accepts them.
-"""
-function workprecision_setup(
-        alg;
-        name = nothing,
-        tags = Symbol[],
-        prob_choice = nothing,
-        kwargs...,
-    )
-    setup = Dict{Symbol, Any}(:alg => alg)
-    name === nothing || (setup[:name] = name)
-    isempty(tags) || (setup[:tags] = collect(tags))
-    prob_choice === nothing || (setup[:prob_choice] = prob_choice)
-    for (key, value) in kwargs
-        setup[key] = value
-    end
-    return setup
-end
-
-"""
     extrapolation_tuning_setups(mod::Module = Main; tolerances = nothing,
         prob_choice = nothing, lanes = (:endpoint,)) -> Vector{Dict{Symbol, Any}}
 
 Build midpoint-extrapolation tuning variants (threading, subdivision sequence, and order
-bounds) tagged with `:extrapolation_tuning` for inclusion in a `WorkPrecisionSet` setup
-list. Solvers missing from `mod` are skipped, and `tolerances` gives the variants their
-own `:abstols` and `:reltols` sweep.
+bounds) tagged with `:extrapolation_tuning` to pass via `extra_setups` into
+`DiffEqDevTools.autobenchmark`. Standard solver selection comes from `SciMLBase.alg_spec`
+and `DiffEqDevTools` profiles rather than manual lists.
 """
 function extrapolation_tuning_setups(
         mod::Module = Main;
@@ -286,13 +261,29 @@ function _format_lane_heading(lane::Symbol)
     return replace(titlecase(string(lane)), "_" => " ")
 end
 
+function _with_plot_title(plot_kwargs, title::AbstractString)
+    pairs_kw = pairs(plot_kwargs)
+    if haskey(pairs_kw, :title)
+        return plot_kwargs
+    end
+    return merge(NamedTuple(pairs_kw), (; title = String(title)))
+end
+
+function _view_plot_title(lane_label::Union{Nothing, AbstractString}, view_label::AbstractString)
+    return lane_label === nothing ? String(view_label) : "$(lane_label): $(view_label)"
+end
+
 """
     render_workprecision_suite(wp_set, error_floor; families = nothing,
         reference_tags = [:reference], best_n = 2, plot_fn = nothing,
-        plot_kwargs = NamedTuple(), show_all_table = true, show_family_tables = true)
+        plot_kwargs = NamedTuple(), show_all_table = true, show_family_tables = true,
+        lane_label = nothing)
 
 Render the `autoplot` cross-family comparison (`best_of_families`), each auto-detected
-within-family view, and the full summary table from a single `WorkPrecisionSet`.
+within-family view, and the full summary table from a single `WorkPrecisionSet`. Each
+call to `plot_fn` receives a `title` identifying the lane (when `lane_label` is given)
+and view unless `plot_kwargs` already provides `:title`, so figures remain identifiable
+when Weave groups chunk plots at the end of a code chunk.
 """
 function render_workprecision_suite(
         wp_set, error_floor;
@@ -303,6 +294,7 @@ function render_workprecision_suite(
         plot_kwargs = NamedTuple(),
         show_all_table::Bool = true,
         show_family_tables::Bool = true,
+        lane_label::Union{Nothing, AbstractString} = nothing,
     )
     assert_unique_work_table_identities(wp_set)
     devtools = parentmodule(typeof(wp_set))
@@ -312,16 +304,23 @@ function render_workprecision_suite(
         best_wp = views["best_of_families"]
         display_markdown("### Best of Families")
         print_work_table(best_wp, error_floor)
-        plot_fn !== nothing && plot_fn(best_wp; plot_kwargs...)
+        if plot_fn !== nothing
+            kw = _with_plot_title(plot_kwargs, _view_plot_title(lane_label, "Best of Families"))
+            plot_fn(best_wp; kw...)
+        end
     end
 
     family_keys = sort!(filter(k -> startswith(k, "family_"), collect(keys(views))))
     for key in family_keys
         family_wp = views[key]
         tag = Symbol(key[8:end])
-        display_markdown("### Family: $(_format_family_heading(tag))")
+        heading = "Family: $(_format_family_heading(tag))"
+        display_markdown("### $(heading)")
         show_family_tables && print_work_table(family_wp, error_floor)
-        plot_fn !== nothing && plot_fn(family_wp; plot_kwargs...)
+        if plot_fn !== nothing
+            kw = _with_plot_title(plot_kwargs, _view_plot_title(lane_label, heading))
+            plot_fn(family_wp; kw...)
+        end
     end
 
     if any(wp -> :extrapolation_tuning in wp.tags, wp_set[:])
@@ -329,7 +328,10 @@ function render_workprecision_suite(
         views["extrapolation_tuning"] = tuning_wp
         display_markdown("### Extrapolation Tuning")
         show_family_tables && print_work_table(tuning_wp, error_floor)
-        plot_fn !== nothing && plot_fn(tuning_wp; plot_kwargs...)
+        if plot_fn !== nothing
+            kw = _with_plot_title(plot_kwargs, _view_plot_title(lane_label, "Extrapolation Tuning"))
+            plot_fn(tuning_wp; kw...)
+        end
     end
 
     if show_all_table && haskey(views, "all")
@@ -344,14 +346,51 @@ end
     render_workprecision_lane(lane, wp_set, error_floor; kwargs...)
 
 Render one benchmark lane (`:endpoint` or `:dense_output`) under its heading via
-[`render_workprecision_suite`](@ref). Call it once per Weave chunk so each lane's
-figures stay with its tables.
+[`render_workprecision_suite`](@ref), tagging every emitted plot with the lane heading.
+Call it once per Weave chunk so each lane's figures stay under that lane's section.
 """
 function render_workprecision_lane(lane::Symbol, wp_set, error_floor; kwargs...)
-    display_markdown("## $(_format_lane_heading(lane))")
-    return render_workprecision_suite(wp_set, error_floor; kwargs...)
+    lane_heading = _format_lane_heading(lane)
+    display_markdown("## $(lane_heading)")
+    return render_workprecision_suite(wp_set, error_floor; lane_label = lane_heading, kwargs...)
 end
 
+"""
+    render_workprecision_exclusions(report)
+
+Render the candidate exclusion summary table from a `DiffEqDevTools.BenchmarkReport`
+when any candidates were skipped or unavailable.
+"""
+function render_workprecision_exclusions(report)
+    isempty(report.skipped) && return nothing
+    devtools = parentmodule(typeof(report))
+    if isdefined(devtools, :exclusion_table)
+        display_markdown("## Skipped / Unavailable Candidates")
+        display_markdown(devtools.exclusion_table(report))
+    end
+    return nothing
+end
+
+"""
+    render_workprecision_report(report, error_floor; show_exclusions = true, kwargs...)
+
+Render each lane in a `DiffEqDevTools.BenchmarkReport` via
+[`render_workprecision_lane`](@ref), followed by [`render_workprecision_exclusions`](@ref)
+when `show_exclusions = true`. Each plot receives its lane and view title so figures remain
+identifiable even when called from a single Weave chunk.
+"""
+function render_workprecision_report(
+        report, error_floor;
+        show_exclusions::Bool = true,
+        kwargs...,
+    )
+    all_views = Dict{Symbol, Any}()
+    for lane in report.lane_order
+        all_views[lane] = render_workprecision_lane(lane, report.lanes[lane], error_floor; kwargs...)
+    end
+    show_exclusions && render_workprecision_exclusions(report)
+    return all_views
+end
 function assert_work_table_markdown_fixture()
     prob = (tspan = (0.0, 1.0),)
     fixtures = (

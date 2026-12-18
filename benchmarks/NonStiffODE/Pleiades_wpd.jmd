@@ -45,6 +45,15 @@ include(joinpath(@__DIR__, "..", "workprecision_suite.jl"))
 const PLEIADES_ERROR_FLOOR = 1.0e-9
 ```
 
+The endpoint and dense interpolation suites are generated automatically via
+`DiffEqDevTools.autobenchmark` with `NonstiffODE` (discovering loaded solvers
+from co-located `SciMLBase.alg_spec` metadata) and sliced with
+`DiffEqDevTools.autoplot` into cross-family (`Best of Families`), per-family,
+and full summary views without re-solving any method. Rate calculations exclude
+errors at or below `1e-9`, a conservative bound above the measured final-point
+gap between the reference and a tighter solve; an em dash means that the rate
+or counter is unavailable or unresolved.
+
 ```julia
 sol = solve(prob, Vern8(), abstol = 1/10^12, reltol = 1/10^10, maxiters = 1000000)
 sol_endpoint = solve(prob, Vern8(), abstol = 1/10^12, reltol = 1/10^10, maxiters = 1000000,
@@ -54,73 +63,44 @@ test_sol = sol_endpoint
 plot(sol)
 ```
 
-The endpoint and dense interpolation lanes use tagged setup lists and are
-sliced with `DiffEqDevTools.autoplot` into cross-family (`Best of Families`),
-per-family, tuning, and full summary views without re-solving any method. Rate
-calculations exclude errors at or below `1e-9`, a conservative bound above the
-measured final-point gap between the reference and a tighter solve; an em dash
-means that the rate or counter is unavailable or unresolved.
+```julia
+profile = NonstiffODE(
+    coverage = :comprehensive,
+    outputs = (:endpoint, :dense),
+    external = :available,
+    include_sdc = true,
+    abstols = abstols,
+    reltols = reltols,
+    numruns = 100,
+    maxiters = 10000,
+)
+report = autobenchmark(
+    prob, profile;
+    reference = test_sol,
+    dense_reference = test_sol_dense,
+    extra_setups = extrapolation_tuning_setups(@__MODULE__),
+    env = @__MODULE__,
+    problem_name = "Pleiades",
+    verbose = SciMLLogging.None(),
+)
+```
 
 ```julia
-endpoint_setups = [
-    workprecision_setup(DP5(); name = "DP5", tags = [:explicit_rk]),
-    workprecision_setup(dopri5(); name = "dopri5", tags = [:explicit_rk]),
-    workprecision_setup(Tsit5(); name = "Tsit5", tags = [:explicit_rk]),
-    workprecision_setup(Vern6(); name = "Vern6", tags = [:explicit_rk]),
-    workprecision_setup(Vern7(); name = "Vern7", tags = [:explicit_rk]),
-    workprecision_setup(Vern8(); name = "Vern8", tags = [:explicit_rk]),
-    workprecision_setup(Vern9(); name = "Vern9", tags = [:explicit_rk]),
-    workprecision_setup(DP8(); name = "DP8", tags = [:explicit_rk]),
-    workprecision_setup(dop853(); name = "dop853", tags = [:explicit_rk]),
-    workprecision_setup(IRKGL16(simd = false); name = "IRKGL16", tags = [:explicit_rk]),
-    workprecision_setup(IRKGL16(simd = true); name = "IRKGL16 SIMD", tags = [:explicit_rk]),
-    workprecision_setup(VCABM(); name = "VCABM", tags = [:adams, :multistep]),
-    workprecision_setup(CVODE_Adams(); name = "CVODE_Adams", tags = [:adams]),
-    workprecision_setup(lsoda(); name = "lsoda", tags = [:multistep]),
-    workprecision_setup(odex(); name = "odex", tags = [:extrapolation]),
-    workprecision_setup(ddeabm(); name = "ddeabm", tags = [:adams, :multistep]),
-    workprecision_setup(ARKODE(Sundials.Explicit(), order = 6); name = "ARKODE", tags = [:explicit_rk]),
-    workprecision_setup(
-        SDC(sweeper = SDCSweeper.FE, num_nodes = 4, num_sweeps = 4);
-        name = "SDC-FE (4 nodes, 4 sweeps)", tags = [:sdc],
-    ),
-    workprecision_setup(
-        SDC(sweeper = SDCSweeper.FE, num_nodes = 4, num_sweeps = 7);
-        name = "SDC-FE (4 nodes, 7 sweeps)", tags = [:sdc],
-    ),
-]
-append!(endpoint_setups, extrapolation_tuning_setups(@__MODULE__; lanes = (:endpoint,)))
-wp_endpoint = WorkPrecisionSet(
-    prob, abstols, reltols, endpoint_setups; appxsol = test_sol,
-    save_everystep = false, verbose = SciMLLogging.None(), maxiters = 10000, numruns = 100,
-)
 render_workprecision_lane(
-    :endpoint, wp_endpoint, PLEIADES_ERROR_FLOOR;
+    :endpoint, report.lanes[:endpoint], PLEIADES_ERROR_FLOOR;
     plot_fn = (s; kwargs...) -> display(plot(s; kwargs...)),
 )
 ```
 
 ```julia
-dense_setups = [
-    workprecision_setup(DP5(); name = "DP5", tags = [:explicit_rk]),
-    workprecision_setup(Tsit5(); name = "Tsit5", tags = [:explicit_rk]),
-    workprecision_setup(Vern6(); name = "Vern6", tags = [:explicit_rk]),
-    workprecision_setup(Vern7(); name = "Vern7", tags = [:explicit_rk]),
-    workprecision_setup(Vern8(); name = "Vern8", tags = [:explicit_rk]),
-    workprecision_setup(Vern9(); name = "Vern9", tags = [:explicit_rk]),
-    workprecision_setup(DP8(); name = "DP8", tags = [:explicit_rk]),
-    workprecision_setup(IRKGL16(simd = false); name = "IRKGL16", tags = [:explicit_rk]),
-    workprecision_setup(IRKGL16(simd = true); name = "IRKGL16 SIMD", tags = [:explicit_rk]),
-]
-wp_dense = WorkPrecisionSet(
-    prob, abstols, reltols, dense_setups; appxsol = test_sol_dense,
-    error_estimate = :L2, dense_errors = true, verbose = SciMLLogging.None(),
-    maxiters = 10000, numruns = 100,
-)
 render_workprecision_lane(
-    :dense_output, wp_dense, PLEIADES_ERROR_FLOOR;
+    :dense_output, report.lanes[:dense_output], PLEIADES_ERROR_FLOOR;
     plot_fn = (s; kwargs...) -> display(plot(s; kwargs...)),
 )
+```
+
+```julia
+render_workprecision_exclusions(report)
 ```
 
 ## Spectral Deferred Correction Reference-Floor Check
@@ -134,13 +114,13 @@ tighter tolerances can hit the reference floor:
 ```julia
 using Statistics: mean
 ref_check = solve(prob, Vern8(), abstol = 1e-14, reltol = 1e-12, maxiters = 1000000)
-ref_floor = mean(abs.(ref_check.u[end] - sol(ref_check.t[end])))
+ref_floor = mean(abs.(ref_check.u[end] - test_sol(ref_check.t[end])))
 println("Estimated reference final-point gap: $ref_floor")
 for (name, sweeps) in (("SDC-FE (4 nodes, 4 sweeps)", 4), ("SDC-FE (4 nodes, 7 sweeps)", 7))
     alg = SDC(sweeper = SDCSweeper.FE, num_nodes = 4, num_sweeps = sweeps)
     for (abstol, reltol) in zip(abstols, reltols)
         s = solve(prob, alg; abstol = abstol, reltol = reltol)
-        err = mean(abs.(s.u[end] - sol(s.t[end])))
+        err = mean(abs.(s.u[end] - test_sol(s.t[end])))
         flag = err <= 10 * ref_floor ? " (reference-limited)" : ""
         println("$name abstol=$abstol reltol=$reltol: nf=$(s.stats.nf), final error=$err$flag")
     end
