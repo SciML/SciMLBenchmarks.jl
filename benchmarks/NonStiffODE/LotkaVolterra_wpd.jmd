@@ -28,17 +28,9 @@ abstols = 1.0 ./ 10.0 .^ (6:13)
 reltols = 1.0 ./ 10.0 .^ (3:10);
 sol = solve(prob, Vern7(), abstol = 1/10^14, reltol = 1/10^14)
 sol2 = solve(probstatic, Vern7(), abstol = 1/10^14, reltol = 1/10^14)
-sol_endpoint = solve(prob, Vern7(), abstol = 1/10^14, reltol = 1/10^14,
-    save_everystep = false, dense = false)
-sol2_endpoint = solve(probstatic, Vern7(), abstol = 1/10^14, reltol = 1/10^14,
-    save_everystep = false, dense = false)
-test_sol_dense = [sol, sol2]
-test_sol = [sol_endpoint, sol2_endpoint];
+test_sol = [sol, sol2];
 using Plots;
 gr()
-include(joinpath(@__DIR__, "..", "workprecision_suite.jl"))
-
-const LOTKA_VOLTERRA_ERROR_FLOOR = 1.0e-14
 ```
 
 ```julia
@@ -46,19 +38,10 @@ plot(sol)
 ```
 
 The endpoint and dense interpolation suites are generated automatically via
-`DiffEqDevTools.autobenchmark` with `NonstiffODE` (discovering loaded
-explicit Runge-Kutta, static-array, SIMD, Adams-Bashforth-Moulton,
-extrapolation, `IRKGL16`, and external wrappers from co-located
-`SciMLBase.alg_spec` metadata) and sliced with `DiffEqDevTools.autoplot`.
-The endpoint-only extrapolation tuning comparison sweeps equal absolute and
-relative tolerances from `1e-8` through `1e-13`. For dense output on this
-periodic problem, continuous $L^2$ error tests each method's interpolant;
-`IRKGL16` is automatically excluded from the dense lane because the pinned
-`IRKGaussLegendre` release returns `dense = false` (dense output is being added
-upstream in [IRKGaussLegendre.jl#150](https://github.com/SciML/IRKGaussLegendre.jl/pull/150)).
+`DiffEqDevTools.autobenchmark` with `NonstiffODE`, discovering loaded solvers
+and their static-array / SIMD variants from `SciMLBase.alg_spec` metadata.
 
 ```julia
-extrapolation_tols = 1.0 ./ 10.0 .^ (8:13)
 profile = NonstiffODE(
     coverage = :comprehensive,
     outputs = (:endpoint, :dense),
@@ -74,33 +57,39 @@ report = autobenchmark(
     prob, profile;
     static_prob = probstatic,
     reference = test_sol,
-    dense_reference = test_sol_dense,
-    extra_setups = extrapolation_tuning_setups(
-        @__MODULE__;
-        tolerances = (abstols = extrapolation_tols, reltols = extrapolation_tols),
-    ),
     env = @__MODULE__,
     problem_name = "LotkaVolterra",
     verbose = SciMLLogging.None(),
 )
 ```
 
-```julia
-render_workprecision_lane(
-    :endpoint, report.lanes[:endpoint], LOTKA_VOLTERRA_ERROR_FLOOR;
-    plot_fn = (s; kwargs...) -> display(plot(s; kwargs...)),
-)
-```
+## Endpoint Work-Precision
 
 ```julia
-render_workprecision_lane(
-    :dense_output, report.lanes[:dense_output], LOTKA_VOLTERRA_ERROR_FLOOR;
-    plot_fn = (s; kwargs...) -> display(plot(s; kwargs...)),
-)
+for (spec, subset) in plot_views(report; lanes = (:endpoint,))
+    display(plot(subset; title = spec.title))
+end
 ```
 
+## Dense Interpolation Work-Precision
+
+Continuous $L^2$ error tests each solver interpolant across the period. `IRKGL16`
+is automatically excluded from the dense lane because the pinned `IRKGaussLegendre`
+release returns `dense = false` (dense output is being added upstream in
+[IRKGaussLegendre.jl#150](https://github.com/SciML/IRKGaussLegendre.jl/pull/150)),
+while `ODEInterfaceDiffEq`'s `dopri5` and `dop853` return linear fallback
+interpolations.
+
 ```julia
-render_workprecision_exclusions(report)
+for (spec, subset) in plot_views(report; lanes = (:dense_output,))
+    display(plot(subset; title = spec.title))
+end
+```
+
+## Summary
+
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report; error_floor = 1e-14))
 ```
 
 ## Conclusion

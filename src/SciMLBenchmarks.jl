@@ -46,11 +46,9 @@ function weave_file(folder, file, build_list = (:script, :github))
 end
 
 function weave_all(build_list = (:script, :github))
-    benchmarks = joinpath(repo_directory, "benchmarks")
-    for entry in readdir(benchmarks)
-        folder = joinpath(benchmarks, entry)
-        isdir(folder) || continue
-        weave_folder(folder, build_list)
+    for folder in readdir(joinpath(repo_directory, "benchmarks"))
+        folder == "test.jmd" && continue
+        weave_folder(joinpath(repo_directory, "benchmarks", folder), build_list)
     end
     return
 end

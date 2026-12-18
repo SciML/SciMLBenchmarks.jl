@@ -40,28 +40,17 @@ reltols = 1.0 ./ 10.0 .^ (3:6);
 
 using Plots;
 gr()
-include(joinpath(@__DIR__, "..", "workprecision_suite.jl"))
-
-const PLEIADES_ERROR_FLOOR = 1.0e-9
 ```
-
-The endpoint and dense interpolation suites are generated automatically via
-`DiffEqDevTools.autobenchmark` with `NonstiffODE` (discovering loaded solvers
-from co-located `SciMLBase.alg_spec` metadata) and sliced with
-`DiffEqDevTools.autoplot` into cross-family (`Best of Families`), per-family,
-and full summary views without re-solving any method. Rate calculations exclude
-errors at or below `1e-9`, a conservative bound above the measured final-point
-gap between the reference and a tighter solve; an em dash means that the rate
-or counter is unavailable or unresolved.
 
 ```julia
 sol = solve(prob, Vern8(), abstol = 1/10^12, reltol = 1/10^10, maxiters = 1000000)
-sol_endpoint = solve(prob, Vern8(), abstol = 1/10^12, reltol = 1/10^10, maxiters = 1000000,
-    save_everystep = false, dense = false)
-test_sol_dense = TestSolution(sol)
-test_sol = sol_endpoint
+test_sol = TestSolution(sol);
 plot(sol)
 ```
+
+The endpoint and dense interpolation suites are generated automatically via
+`DiffEqDevTools.autobenchmark` with `NonstiffODE`, discovering loaded solvers
+and their variants from `SciMLBase.alg_spec` metadata.
 
 ```julia
 profile = NonstiffODE(
@@ -69,6 +58,7 @@ profile = NonstiffODE(
     outputs = (:endpoint, :dense),
     external = :available,
     include_sdc = true,
+    include_simd = true,
     abstols = abstols,
     reltols = reltols,
     numruns = 100,
@@ -77,54 +67,37 @@ profile = NonstiffODE(
 report = autobenchmark(
     prob, profile;
     reference = test_sol,
-    dense_reference = test_sol_dense,
-    extra_setups = extrapolation_tuning_setups(@__MODULE__),
     env = @__MODULE__,
     problem_name = "Pleiades",
     verbose = SciMLLogging.None(),
 )
 ```
 
-```julia
-render_workprecision_lane(
-    :endpoint, report.lanes[:endpoint], PLEIADES_ERROR_FLOOR;
-    plot_fn = (s; kwargs...) -> display(plot(s; kwargs...)),
-)
-```
+## Endpoint Work-Precision
 
 ```julia
-render_workprecision_lane(
-    :dense_output, report.lanes[:dense_output], PLEIADES_ERROR_FLOOR;
-    plot_fn = (s; kwargs...) -> display(plot(s; kwargs...)),
-)
-```
-
-```julia
-render_workprecision_exclusions(report)
-```
-
-## Spectral Deferred Correction Reference-Floor Check
-
-`SDC` from OrdinaryDiffEqSDC iterates the explicit-Euler sweeper `SDCSweeper.FE`
-over four Radau-right Legendre nodes (`num_sweeps = 4` giving order 5, and
-`num_sweeps = 7` reaching the order-7 collocation order). Because the Pleiades
-reference solve is only accurate to about `1e-10`, the high-order SDC points at
-tighter tolerances can hit the reference floor:
-
-```julia
-using Statistics: mean
-ref_check = solve(prob, Vern8(), abstol = 1e-14, reltol = 1e-12, maxiters = 1000000)
-ref_floor = mean(abs.(ref_check.u[end] - test_sol(ref_check.t[end])))
-println("Estimated reference final-point gap: $ref_floor")
-for (name, sweeps) in (("SDC-FE (4 nodes, 4 sweeps)", 4), ("SDC-FE (4 nodes, 7 sweeps)", 7))
-    alg = SDC(sweeper = SDCSweeper.FE, num_nodes = 4, num_sweeps = sweeps)
-    for (abstol, reltol) in zip(abstols, reltols)
-        s = solve(prob, alg; abstol = abstol, reltol = reltol)
-        err = mean(abs.(s.u[end] - test_sol(s.t[end])))
-        flag = err <= 10 * ref_floor ? " (reference-limited)" : ""
-        println("$name abstol=$abstol reltol=$reltol: nf=$(s.stats.nf), final error=$err$flag")
-    end
+for (spec, subset) in plot_views(report; lanes = (:endpoint,))
+    display(plot(subset; title = spec.title))
 end
+```
+
+## Dense Interpolation Work-Precision
+
+Continuous $L^2$ error tests each solver interpolant over the integration
+interval. `IRKGL16` is automatically excluded from the dense lane because it
+returns `dense = false`, while `ODEInterfaceDiffEq`'s `dopri5` and `dop853`
+return linear fallback interpolations.
+
+```julia
+for (spec, subset) in plot_views(report; lanes = (:dense_output,))
+    display(plot(subset; title = spec.title))
+end
+```
+
+## Summary
+
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report; error_floor = 1e-9))
 ```
 
 ## Conclusion
