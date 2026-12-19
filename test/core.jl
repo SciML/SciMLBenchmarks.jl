@@ -1,6 +1,8 @@
 using SciMLBenchmarks
 using Test
 
+include("footer_legacy.jl")
+
 @testset "documentation workflow consistency" begin
     repository_root = dirname(@__DIR__)
     @test !isfile(joinpath(repository_root, ".github", "workflows", "DocPreviewCleanup.yml"))
@@ -260,6 +262,81 @@ end
     end
 end
 
+@testset "Julia depot cache only on runners without a persistent depot" begin
+    workflow = read(joinpath(dirname(@__DIR__), ".github", "workflows", "benchmarks.yml"), String)
+    benchmark_job = workflow_job(workflow, "benchmark")
+    @test !isnothing(benchmark_job)
+    if !isnothing(benchmark_job)
+        detection = findfirst("run: .github/scripts/detect-persistent-depot.sh", benchmark_job[:body])
+        cache = findfirst(
+            "- uses: julia-actions/cache@v3\n        if: steps.depot.outputs.persistent != 'true'\n",
+            benchmark_job[:body],
+        )
+        @test !isnothing(detection) && !isnothing(cache) && first(detection) < first(cache)
+    end
+
+    script = joinpath(dirname(@__DIR__), ".github", "scripts", "detect-persistent-depot.sh")
+    mktempdir() do home
+        function detect(depot_path = nothing)
+            output = joinpath(home, "github_output")
+            rm(output; force = true)
+            withenv("HOME" => home, "GITHUB_OUTPUT" => output, "JULIA_DEPOT_PATH" => depot_path) do
+                run(`bash $script`)
+            end
+            return read(output, String)
+        end
+
+        mkpath(joinpath(home, ".julia"))
+        @test detect() == "persistent=false\n"
+        mkpath(joinpath(home, ".julia", "compiled"))
+        @test detect() == "persistent=true\n"
+
+        custom_depot = joinpath(home, "depot")
+        @test detect("$custom_depot:$(joinpath(home, ".julia"))") == "persistent=false\n"
+        mkpath(joinpath(custom_depot, "compiled"))
+        @test detect("$custom_depot:") == "persistent=true\n"
+    end
+end
+
+@testset "publish output without sshd" begin
+    script = joinpath(dirname(@__DIR__), ".github", "scripts", "test-publish-benchmark-output.sh")
+    mktemp() do probe, io
+        write(
+            io, raw"""
+            command() {
+                if [[ "$#" == 2 && "$1" == -v && ( "$2" == sshd || "$2" == /usr/sbin/sshd ) ]]; then
+                    return 1
+                fi
+                builtin command "$@"
+            }
+            """
+        )
+        close(io)
+        output = IOBuffer()
+        cmd = addenv(`bash $script`, "BASH_ENV" => probe)
+        process = run(pipeline(ignorestatus(cmd); stdout = output))
+        @test process.exitcode == 0
+        @test String(take!(output)) == "Skipping publish output test: sshd is unavailable.\n"
+    end
+end
+
+@testset "publish output with sshd on a relative PATH" begin
+    script = joinpath(dirname(@__DIR__), ".github", "scripts", "test-publish-benchmark-output.sh")
+    mktempdir() do directory
+        shim_dir = "path shims"
+        mkdir(joinpath(directory, shim_dir))
+        sshd = joinpath(directory, shim_dir, "sshd")
+        write(sshd, "#!/bin/sh\necho 'Relative PATH sshd was invoked.' >&2\nexit 1\n")
+        chmod(sshd, 0o755)
+
+        cmd = addenv(Cmd(`bash $script`; dir = directory), "PATH" => "$(shim_dir):$(ENV["PATH"])")
+        output = IOBuffer()
+        process = run(pipeline(ignorestatus(cmd); stderr = output))
+        @test process.exitcode == 128
+        @test "Relative PATH sshd was invoked." in split(String(take!(output)), '\n')
+    end
+end
+
 @testset "root test workflow" begin
     workflow = read(joinpath(dirname(@__DIR__), ".github", "workflows", "test.yml"), String)
     test_job = match(r"(?ms)^  test:\n(?<body>.*?)(?=^  [a-zA-Z][a-zA-Z0-9_-]*:\n|\z)", workflow)
@@ -459,9 +536,13 @@ end
 
 @testset "weave_file" begin
     benchmarks_dir = joinpath(dirname(@__DIR__), "benchmarks")
+    caller_project = Base.active_project()
     SciMLBenchmarks.weave_file(joinpath(benchmarks_dir, "Testing"), "test.jmd")
+    @test Base.active_project() == caller_project
 
     output = joinpath(dirname(@__DIR__), "markdown", "Testing", "test.md")
     @test isfile(output)
     @test occursin("To locally run this benchmark", read(output, String))
 end
+
+include("weave_worker.jl")
