@@ -4,9 +4,9 @@ set -eo pipefail
 # Detect changed benchmark files and produce a JSON matrix for GHA.
 # Replicates the project-coalescing logic:
 #   - A changed .jmd file triggers a rebuild of just that file
-#   - Any other changed file triggers a rebuild of its entire benchmark directory
+#   - Any other changed file triggers a rebuild of its entire benchmark directory,
+#     with one target per .jmd file unless the directory sets split = false
 #   - If a directory is already being rebuilt, individual .jmd files in it are suppressed
-#   - Directories with split = true emit one target per .jmd file
 # An optional file or directory argument selects a target without diffing Git.
 #
 # Reads runner configuration from:
@@ -92,9 +92,7 @@ BUILD_TARGETS=()
 
 if [[ ${#PROJECTS[@]} -gt 0 ]]; then
     for proj in "${!PROJECTS[@]}"; do
-        split=$(read_toml_key "${proj}/benchmark_config.toml" "split")
-        split=${split%%#*}
-        if [[ "${split//[[:space:]]/}" == true ]]; then
+        if is_split_benchmark "${proj}"; then
             shopt -s nullglob dotglob
             for f in "${proj}"/*.jmd; do
                 [[ -f "${f}" ]] || continue
