@@ -27,6 +27,7 @@ using OrdinaryDiffEq, Plots, Dates, BenchmarkTools
 using OrdinaryDiffEqRosenbrock: Rodas5
 using OrdinaryDiffEqTsit5: Tsit5
 using Random
+using Integrals: GaussLegendre
 Random.seed!(42)
 
 @parameters t
@@ -53,7 +54,7 @@ chains = [
 
 pinn_results = []
 for (name, chain) in chains
-    strategy_ = QuadratureTraining()
+    strategy_ = QuadratureTraining(quadrature_alg = GaussLegendre(n = 5))
     discretization = PhysicsInformedNN(chain, strategy_)
     @named pde_system = PDESystem(eq, bcs, domains, [t], [i(t)])
     prob = NeuralPDE.discretize(pde_system, discretization)
