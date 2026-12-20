@@ -7,7 +7,7 @@ These benchmarks compare the runtime and error of a range of nonlinear solvers o
 initialization problem of a Doyle-Fuller-Newman (DFN) battery model, which is defined in the
 setup below. We test the following solvers:
 
-  - NonlinearSolve.jl's default polyalgorithm, [Newton Raphson](https://docs.sciml.ai/NonlinearSolve/stable/api/nonlinearsolve/#NonlinearSolve.NewtonRaphson) (with and without line searches), Newton-Krylov with GMRES, `DFSane`, [trust region](https://docs.sciml.ai/NonlinearSolve/stable/api/nonlinearsolve/#NonlinearSolve.TrustRegion) (with several radius update schemes), and Levenberg-Marquardt (with and without geodesic acceleration, and with a Cholesky linear solver).
+  - NonlinearSolve.jl's default polyalgorithm, [Newton Raphson](https://docs.sciml.ai/NonlinearSolve/stable/api/nonlinearsolve/#NonlinearSolve.NewtonRaphson) (with and without line searches), Newton-Krylov with GMRES, `DFSane`, [trust region](https://docs.sciml.ai/NonlinearSolve/stable/api/nonlinearsolve/#NonlinearSolve.TrustRegion) (with several radius update schemes, and with the Dogleg step), and Levenberg-Marquardt (with and without geodesic acceleration, and with a Cholesky linear solver).
   - Sundials's [KINSOL](https://docs.sciml.ai/NonlinearSolve/stable/api/sundials/#Solver-API) (`KINSOL()`): Newton Raphson, Newton-Krylov, and Newton Raphson with a line search.
   - NLsolve.jl's [Newton Raphson and trust region](https://docs.sciml.ai/NonlinearSolve/stable/api/nlsolve/#Solver-API) methods (`NLsolveJL(method=:newton)` and `NLsolveJL()`).
   - MINPACK's [Modified Powell and Levenberg-Marquardt](https://docs.sciml.ai/NonlinearSolve/stable/api/minpack/#NonlinearSolveMINPACK.CMINPACK) methods (`CMINPACK(method=:hybr)` and `CMINPACK(method=:lm)`).
@@ -57,6 +57,8 @@ solvers_all = [
     (; pkg = :nonlinearsolve, name = "DFSane", solver = Dict(:alg => DFSane())),
     (; pkg = :nonlinearsolve, name = "Trust Region",
         solver = Dict(:alg => TrustRegion(; autodiff = AutoEnzyme()))),
+    (; pkg = :nonlinearsolve, name = "Trust Region (Dogleg)",
+        solver = Dict(:alg => TrustRegionDogleg(; autodiff = AutoEnzyme()))),
     (; pkg = :nonlinearsolve,
         name = "Trust Region (NLsolve Update)",
         solver = Dict(:alg => TrustRegion(; radius_update_scheme = RUS.NLsolve, autodiff = AutoEnzyme()))),
@@ -407,6 +409,13 @@ pretty_table(io, reshape(solver_successes, 1, :); backend = :html,
 println(io, "```")
 Docs.Text(String(take!(io)))
 ```
+
+`TrustRegion` computes its steps with Moré's method by default, and stalls on this problem with
+every radius update scheme. The equations are badly scaled (the Jacobian's condition number is
+about 10¹⁴). With its default radius update, Moré's method stops making progress about 1.07
+from the solution, and the same happens in 200-bit arithmetic, so rounding error is not the
+cause. The Dogleg step (`TrustRegionDogleg`) reaches the solution, and so does Moré's method
+once each equation is divided by its largest Jacobian entry.
 
 None of the six PETSc SNES configurations solves this problem, for three different reasons.
 The runs without a line search (plain Newton Raphson, with QR, and Newton-Krylov with GMRES)
