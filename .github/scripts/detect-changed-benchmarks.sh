@@ -19,6 +19,12 @@ set -eo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/read-benchmark-config.sh"
 
+# Shared files and every consuming page, for required-run selection.
+declare -A SHARED_FILE_CONSUMERS=(
+    ["benchmarks/ComplicatedPDE/Manifest.toml"]="benchmarks/ComplicatedPDE/Filament.jmd benchmarks/ComplicatedPDE/SpringBlockNonLinearResistance.jmd"
+    ["benchmarks/ComplicatedPDE/Project.toml"]="benchmarks/ComplicatedPDE/Filament.jmd benchmarks/ComplicatedPDE/SpringBlockNonLinearResistance.jmd"
+)
+
 if [[ $# -gt 0 ]]; then
     target="${1%/}"
     if [[ -d "${target}" && -f "${target}/Project.toml" ]]; then

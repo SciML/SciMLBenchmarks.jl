@@ -191,4 +191,28 @@ if (cd "${FIXTURE}" && .github/scripts/detect-changed-benchmarks.sh benchmarks/M
     exit 1
 fi
 
-echo 'Split and normal folders, file coalescing, config inheritance, and manual targets passed.'
+# Each recorded shared file must list every page of its folder.
+map_entries=$(awk '/^declare -A SHARED_FILE_CONSUMERS=\(/{inside=1; next} inside && /^\)/{inside=0} inside' \
+    "${REPO_ROOT}/.github/scripts/detect-changed-benchmarks.sh")
+if [[ -z "${map_entries}" ]]; then
+    echo 'The shared-file consumer map must record the benchmark environments.' >&2
+    exit 1
+fi
+while IFS= read -r entry; do
+    [[ -z "${entry}" ]] && continue
+    shared=$(sed -n 's/^ *\["\([^"]*\)"\]=".*"$/\1/p' <<< "${entry}")
+    consumers=$(sed -n 's/^ *\["[^"]*"\]="\(.*\)"$/\1/p' <<< "${entry}" | tr ' ' '\n' | sort)
+    if [[ ! -f "${REPO_ROOT}/${shared}" ]]; then
+        echo "Shared-file consumer entry names a missing file: ${shared}" >&2
+        exit 1
+    fi
+    folder=$(dirname "${shared}")
+    expected=$(cd "${REPO_ROOT}" && find "${folder}" -maxdepth 1 -name '*.jmd' | sort)
+    if [[ "${consumers}" != "${expected}" ]]; then
+        printf 'Consumers of %s must list every page:\n%s\nGot:\n%s\n' \
+            "${shared}" "${expected}" "${consumers}" >&2
+        exit 1
+    fi
+done <<< "${map_entries}"
+
+echo 'Split and normal folders, file coalescing, config inheritance, manual targets, and shared-file consumers passed.'
