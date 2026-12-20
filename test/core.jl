@@ -14,16 +14,12 @@ end
     )
     mktemp() do environment_file, io
         close(io)
-        if Sys.iswindows()
-            @test_skip true  # bash not available on Windows
-        else
-            run(setenv(`bash $setup`, "BENCHMARK_ENV_FILE" => environment_file))
-            @test read(environment_file, String) ==
-                "export PYTHON=\"\"\n" *
-                "export R_HOME=\"*\"\n" *
-                "export CONDA_JL_HOME=\"\${CONDA_JL_HOME:-\${HOME}/.julia/conda/SciMLBenchmarks/MultiLanguage}\"\n" *
-                "export LD_LIBRARY_PATH=\"\${CONDA_JL_HOME}/lib\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}\"\n"
-        end
+        run(setenv(`bash $setup`, "BENCHMARK_ENV_FILE" => environment_file))
+        @test read(environment_file, String) ==
+            "export PYTHON=\"\"\n" *
+            "export R_HOME=\"*\"\n" *
+            "export CONDA_JL_HOME=\"\${CONDA_JL_HOME:-\${HOME}/.julia/conda/SciMLBenchmarks/MultiLanguage}\"\n" *
+            "export LD_LIBRARY_PATH=\"\${CONDA_JL_HOME}/lib\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}\"\n"
     end
 end
 
@@ -226,6 +222,32 @@ end
         @test occursin("using SciCompDSL", imports[:code])
         @test occursin("@mtkmodel", source)
     end
+end
+
+@testset "IntervalNonlinearProblem accuracy_digits NaN guard" begin
+    source = read(
+        joinpath(
+            dirname(@__DIR__), "benchmarks", "IntervalNonlinearProblem", "suite.jmd"
+        ),
+        String,
+    )
+    source = replace(source, "\r\n" => "\n")
+    definition = match(
+        r"(?ms)^accuracy_digits\(err\) = .*?(?=\n\n|\nfunction )",
+        source,
+    )
+    @test !isnothing(definition)
+    # Eval into a fresh module so the short-form definition does not collide with
+    # any existing binding in the test module.
+    scratch = Module()
+    Core.eval(scratch, Meta.parse(definition.match))
+    accuracy_digits = scratch.accuracy_digits
+    # A non-throwing NaN residual must not poison the combined score / sort.
+    @test accuracy_digits(NaN) == 0.0
+    @test accuracy_digits(Inf) == 0.0
+    @test accuracy_digits(eps()) == 1.0
+    @test accuracy_digits(1.0) == 0.0
+    @test 0.0 < accuracy_digits(1.0e-8) < 1.0
 end
 
 @testset "subprocess" begin
