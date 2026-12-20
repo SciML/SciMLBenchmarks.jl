@@ -316,7 +316,12 @@ end
         cmd = addenv(`bash $script`, "BASH_ENV" => probe)
         process = run(pipeline(ignorestatus(cmd); stdout = output))
         @test process.exitcode == 0
-        @test String(take!(output)) == "Skipping publish output test: sshd is unavailable.\n"
+        @test String(take!(output)) == """
+            Published on attempt 4.
+            Failed to push to SciMLBenchmarksOutput after 2 attempts.
+            Retried concurrent publishes from one clone and kept every page.
+            Skipping publish output test: sshd is unavailable.
+            """
     end
 end
 
