@@ -8,9 +8,13 @@ on:
       - '.github/benchmark_defaults.toml'
       - '.github/scripts/build_benchmark.sh'
       - '.github/scripts/detect-changed-benchmarks.sh'
+      - '.github/scripts/detect-persistent-depot.sh'
+      - '.github/scripts/github_known_hosts'
+      - '.github/scripts/publish_benchmark_output.sh'
       - '.github/scripts/read-benchmark-config.sh'
       - '.github/scripts/test-build-benchmark.sh'
       - '.github/scripts/test-detect-changed-benchmarks.sh'
+      - '.github/scripts/test-publish-benchmark-output.sh'
       - '.github/workflows/benchmarks.yml'
   pull_request:
     types: [opened, synchronize, reopened, closed]
@@ -54,6 +58,8 @@ jobs:
         run: bash .github/scripts/test-detect-changed-benchmarks.sh
       - name: Test benchmark build setup
         run: bash .github/scripts/test-build-benchmark.sh
+      - name: Test publishing benchmark output
+        run: bash .github/scripts/test-publish-benchmark-output.sh
       - name: Detect changed benchmarks
         id: detect
         run: .github/scripts/detect-changed-benchmarks.sh
@@ -103,7 +109,13 @@ jobs:
         with:
           version: ${{ matrix.julia_version }}
 
+      - name: Detect persistent Julia depot
+        id: depot
+        run: .github/scripts/detect-persistent-depot.sh
+
+      # Archives of a persistent depot exceed the repository's 10 GB cache limit.
       - uses: julia-actions/cache@v3
+        if: steps.depot.outputs.persistent != 'true'
 
       - name: Build benchmark
         run: .github/scripts/build_benchmark.sh "${{ matrix.target }}"
