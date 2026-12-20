@@ -1,6 +1,74 @@
 #!/bin/bash
 set -euo pipefail
 
+# --- Retry leg: concurrent publishers, over a local repository. ------------
+(
+    script_dir=$(cd "$(dirname "$0")" && pwd)
+    fixture=$(mktemp -d)
+    trap 'rm -rf "$fixture"' EXIT
+    cd "$fixture"
+    mkdir -p bin tmp markdown
+    cp "$script_dir/publish_benchmark_output.sh" .
+    # The publisher resolves an SSH client even though file:// never uses it.
+    printf '#!/bin/sh\nexit 1\n' > bin/ssh
+    chmod +x bin/ssh
+    git init -q -b main seed
+    git -C seed -c user.name=Test -c user.email=test@example.org commit -q --allow-empty -m seed
+    git clone -q --bare seed output.git
+    export PATH="$fixture/bin:$PATH" TMPDIR="$fixture/tmp" DEPLOY_KEY=unused
+    export GITHUB_REPOSITORY=owner/benchmarks GITHUB_SHA=fixture
+    export PUBLISH_OUTPUT_REPO="file://$fixture/output.git"
+
+    # Another publisher lands first on attempts 1-3, changing its own page and ours.
+    cat > concurrent-publish <<'EOF_HOOK'
+#!/bin/bash
+set -eu
+[[ "$1" -le 3 ]] || exit 0
+work=$(mktemp -d)
+git clone -q "$PUBLISH_OUTPUT_REPO" "$work"
+mkdir -p "$work/markdown"
+printf 'other %s\n' "$1" | tee "$work/markdown/other$1.md" > "$work/markdown/page.md"
+git -C "$work" add .
+git -C "$work" -c user.name=Other -c user.email=other@example.org commit -q -m "other $1"
+git -C "$work" push -q
+rm -rf "$work"
+EOF_HOOK
+    chmod +x concurrent-publish
+    export PUBLISH_PRE_PUSH_HOOK="$fixture/concurrent-publish"
+
+    printf 'benchmark result\n' > markdown/page.md
+    ./publish_benchmark_output.sh > retry.log 2>&1 || { cat retry.log >&2; exit 1; }
+    grep -F 'Published on attempt 4.' retry.log
+    clones=$(grep -c '^Cloning into' retry.log)
+    if [[ "$clones" -ne 1 ]]; then
+        echo "Expected one clone across all attempts, got $clones." >&2
+        exit 1
+    fi
+    git --git-dir=output.git show HEAD:markdown/page.md | cmp markdown/page.md -
+    for i in 1 2 3; do
+        [[ "$(git --git-dir=output.git show "HEAD:markdown/other$i.md")" == "other $i" ]]
+    done
+    [[ "$(git --git-dir=output.git rev-list --count HEAD)" -eq 5 ]]
+
+    printf 'late result\n' > markdown/page.md
+    if PUBLISH_MAX_ATTEMPTS=2 ./publish_benchmark_output.sh > exhausted.log 2>&1; then
+        echo 'Unexpectedly succeeded after exhausting every attempt.' >&2
+        exit 1
+    fi
+    grep -F 'Failed to push to SciMLBenchmarksOutput after 2 attempts.' exhausted.log | sed 's/^::error:://'
+    test -z "$(ls -A "$TMPDIR")"
+)
+echo 'Retried concurrent publishes from one clone and kept every page.'
+
+sshd=$(command -v sshd || command -v /usr/sbin/sshd || true)
+if [[ -z "$sshd" ]]; then
+    echo 'Skipping publish output test: sshd is unavailable.'
+    exit 0
+fi
+if [[ "$sshd" != /* ]]; then
+    sshd="$PWD/$sshd"
+fi
+
 script_dir=$(cd "$(dirname "$0")" && pwd)
 fixture=$(mktemp -d)
 trap '{ [[ -f "$fixture/sshd.pid" ]] && kill "$(cat "$fixture/sshd.pid")" || true; } 2>/dev/null; rm -rf "$fixture"' EXIT
@@ -11,8 +79,6 @@ mkdir -p "$HOME" "$TMPDIR" markdown
 cp "$script_dir/publish_benchmark_output.sh" .
 ssh-keygen -q -t ed25519 -N '' -f host_key
 ssh-keygen -q -t ed25519 -N '' -f deploy_key
-sshd=$(command -v sshd || command -v /usr/sbin/sshd || true)
-[[ -n "$sshd" ]] || { echo 'sshd is required for this test.' >&2; exit 1; }
 
 git init -q -b main seed
 git -C seed -c user.name=Test -c user.email=test@example.org commit -q --allow-empty -m seed
