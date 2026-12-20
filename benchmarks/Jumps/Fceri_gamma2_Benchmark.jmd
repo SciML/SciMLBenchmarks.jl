@@ -1,0 +1,49 @@
+---
+title: FcεRI Signaling Network Benchmark
+author: Vincent Du
+---
+
+```julia
+using BenchmarkTools, Catalyst, JumpProcesses, Plots, ReactionNetworkImporters, StableRNGs
+```
+
+We compare NRM, DirectCR, and RSSACR on a high-affinity IgE receptor signaling
+network with 3,744 species and 58,276 reactions.[^1] Each simulation runs for 150
+seconds of model time from the integer populations supplied by the BioNetGen model.
+
+```julia
+model_path = joinpath(@__DIR__, "..", "Bio", "Models", "fceri_gamma2.net")
+fceri = complete(loadrxnetwork(BNGNetwork(), model_path))
+u0 = Catalyst.get_u0_map(fceri)
+p = Catalyst.get_parameter_map(fceri)
+```
+
+## Performance benchmark
+
+Each sample starts from the same populations and uses a fresh seeded random
+number generator. The median wall-clock time includes solver initialization.
+
+```julia
+algs = (NRM(), DirectCR(), RSSACR())
+alg_names = [string(nameof(typeof(alg))) for alg in algs]
+times = map(algs) do alg
+    jprob = JumpProblem(
+        fceri, u0, (0.0, 150.0), p;
+        aggregator = alg, save_positions = (false, false), u0_eltype = Int
+    )
+    trial = @benchmark solve(
+        $jprob, SSAStepper(); rng, save_start = false
+    ) setup = (rng = StableRNG(53124)) evals = 1 samples = 3 seconds = 3600
+    return median(trial).time / 1.0e9
+end
+bar(alg_names, collect(times); xlabel = "Algorithm", ylabel = "Median runtime (s)", legend = false)
+```
+
+### References
+
+[^1]: Faeder, J. R. et al. [*Investigation of early events in FcεRI-mediated signaling using a detailed mathematical model*](https://doi.org/10.4049/jimmunol.170.7.3769). J. Immunol. 170, 3769–3781 (2003).
+
+```julia, echo = false
+using SciMLBenchmarks
+SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder], WEAVE_ARGS[:file])
+```
