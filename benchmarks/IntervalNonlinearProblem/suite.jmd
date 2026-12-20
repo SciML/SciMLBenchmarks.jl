@@ -1,15 +1,15 @@
 ---
-title: NonlinearSolve.jl suite of interval root-finding algorithms
+title: Interval Rootfinding Test Suite
 author: Fabian Gittins
 ---
 
 In this benchmark, we will examine how the interval root-finding algorithms
-provided in `NonlinearSolve.jl` fare against one another for a selection of
-examples.
+provided in `BracketingNonlinearSolve.jl` and `SimpleNonlinearSolve.jl` fare against one another for a selection of
+challenging test functions from the literature.
 
 ## `Roots.jl` baseline
 
-To give us sensible measure to compare with, we will use the `Roots.jl` package
+To give us a sensible measure to compare with, we will use the `Roots.jl` package
 as a baseline,
 
 ```julia
@@ -64,13 +64,14 @@ println("Mean absolute error: $(mean(abs.(f.(out, ps))))")
 For simplicity, we will assume the default tolerances of the methods, while
 noting that these can be set.
 
-## `NonlinearSolve.jl` algorithms
+## `BracketingNonlinearSolve.jl` algorithms
 
-With the preliminaries out of the way, let's see how the `NonlinearSolve.jl`
+With the preliminaries out of the way, let's see how the `BracketingNonlinearSolve.jl`
 solvers perform! We define a (non-allocating) function to benchmark,
 
 ```julia
-using NonlinearSolve
+using BracketingNonlinearSolve
+using BracketingNonlinearSolve: Bisection # Roots also exports Bisection leading to a name conflict
 
 function h!(out, ps, uspan, alg)
     for i in 1:N
@@ -85,8 +86,8 @@ end;
 and loop through the methods,
 
 ```julia
-for alg in (Alefeld, NonlinearSolve.Bisection, Brent, Falsi,
-            ITP, Muller, Ridder)
+for alg in (Alefeld, Bisection, Brent, Falsi,
+    ITP, Muller, Ridder, ModAB)
     println("Benchmark of $alg:")
     @btime h!($out, $ps, $uspan, $(alg()))
     println("Mean absolute error: $(mean(abs.(f.(out, ps))))\n")
@@ -94,7 +95,7 @@ end
 ```
 
 Although each method finds the roots with different accuracies, we can see that
-all the `NonlinearSolve.jl` algorithms are performant and non-allocating.
+all the `BracketingNonlinearSolve.jl` algorithms are performant and non-allocating.
 
 ## A different function
 
@@ -126,7 +127,7 @@ uspan = (-100.0, 0.0)
 println("Mean absolute error: $(mean(abs.(g.(out))))")
 ```
 
-So, how do the `NonlinearSolve.jl` methods fare?
+So, how do the `BracketingNonlinearSolve.jl` methods fare?
 
 ```julia
 g(u, p) = g(u)
@@ -141,21 +142,390 @@ function j!(out, uspan, alg)
     out
 end
 
-for alg in (Alefeld, NonlinearSolve.Bisection, Brent, Falsi,
-            ITP, Muller, Ridder)
+for alg in (Alefeld, Bisection, Brent, Falsi,
+    ITP, Muller, Ridder, ModAB)
     println("Benchmark of $alg:")
     @btime j!($out, $uspan, $(alg()))
     println("Mean absolute error: $(mean(abs.(g.(out))))\n")
 end
 ```
 
-Again, we see that the `NonlinearSolve.jl` root-finding algorithms are fast.
+Again, we see that the `BracketingNonlinearSolve.jl` root-finding algorithms are fast.
 However, it is notable that some are able to resolve the root more accurately
 than others. This is entirely to be expected as some of the algorithms, like
 `Bisection`, bracket the root and thus will reliably converge to high accuracy.
 Others, like `Muller`, are not bracketing methods, but can be extremely fast.
 
+## Extended Test Suite with Challenging Functions
+
+Now we'll test the algorithms on a comprehensive suite of challenging test functions
+commonly used in the interval rootfinding literature. These functions exhibit various
+difficulties such as multiple roots, nearly flat regions, discontinuities, and
+extreme sensitivity.
+
+```julia
+using Statistics
+
+# Define challenging test functions
+test_functions = [
+    # Function 1: Polynomial with multiple roots  
+    (name = "Wilkinson-like polynomial",
+        f = (u, p) -> (u - 1) * (u - 2) * (u - 3) * (u - 4) * (u - 5) - p,
+        interval = (0.5, 5.5),
+        p = 0.05),
+
+    # Function 2: Trigonometric with multiple roots
+    (name = "sin(x) - 0.5x",
+        f = (u, p) -> sin(u) - 0.5*u - p,
+        interval = (-10.0, 10.0),
+        p = 0.3),
+
+    # Function 3: Exponential function (sensitive near zero)
+    (name = "exp(x) - 1 - x - x²/2",
+        f = (u, p) -> exp(u) - 1 - u - u^2/2 - p,
+        interval = (-2.0, 2.0),
+        p = 0.005),
+
+    # Function 4: Rational function with pole
+    (name = "1/(x-0.5) - 2",
+        f = (u, p) -> 1/(u - 0.5) - 2 - p,
+        interval = (0.6, 2.0),
+        p = 0.05),
+
+    # Function 5: Logarithmic function
+    (name = "log(x) - x + 2",
+        f = (u, p) -> log(u) - u + 2 - p,
+        interval = (0.1, 3.0),
+        p = 0.05),
+
+    # Function 6: High oscillation function
+    (name = "sin(20x) + sin(x) + x",
+        f = (u, p) -> sin(20*u) + sin(u) + u - p,
+        interval = (-5.0, 5.0),
+        p = 2.0),
+
+    # Function 7: Function with very flat region
+    (name = "x³ - 2x² + x",
+        f = (u, p) -> u^3 - 2*u^2 + u - p,
+        interval = (-1.0, 2.0),
+        p = 0.025),
+
+    # Function 8: Bessel-like function
+    (name = "x·sin(1/x) - 0.1",
+        f = (u, p) -> u * sin(1/u) - 0.1 - p,
+        interval = (0.01, 1.0),
+        p = 0.01)
+]
+
+# Add SimpleNonlinearSolve algorithms  
+using SimpleNonlinearSolve
+
+# Combined algorithm list from both packages
+all_algorithms = [
+    (name = "Alefeld (BNS)", alg = () -> Alefeld(), package = "BracketingNonlinearSolve"),
+    (name = "Bisection (BNS)", alg = () -> Bisection(), package = "BracketingNonlinearSolve"),
+    (name = "Brent (BNS)", alg = () -> Brent(), package = "BracketingNonlinearSolve"),
+    (name = "Falsi (BNS)", alg = () -> Falsi(), package = "BracketingNonlinearSolve"),
+    (name = "ITP (BNS)", alg = () -> ITP(), package = "BracketingNonlinearSolve"),
+    (name = "Ridder (BNS)", alg = () -> Ridder(), package = "BracketingNonlinearSolve"),
+    (name = "ModAB (BNS)", alg = () -> ModAB(), package = "BracketingNonlinearSolve"),
+    (name = "Bisection (SNS)", alg = () -> SimpleNonlinearSolve.Bisection(),
+        package = "SimpleNonlinearSolve"),
+    (name = "Brent (SNS)", alg = () -> SimpleNonlinearSolve.Brent(),
+        package = "SimpleNonlinearSolve"),
+    (name = "Falsi (SNS)", alg = () -> SimpleNonlinearSolve.Falsi(),
+        package = "SimpleNonlinearSolve"),
+    (name = "Ridders (SNS)", alg = () -> SimpleNonlinearSolve.Ridder(),
+        package = "SimpleNonlinearSolve")
+]
+
+# Benchmark function for testing all algorithms on a given function
+function benchmark_function(test_func, N_samples = 10000)
+    println("\n=== Testing: $(test_func.name) ===")
+    println("Interval: $(test_func.interval)")
+    println("Parameter: $(test_func.p)")
+
+    results = []
+
+    # Test Roots.jl baseline
+    try
+        # Cache the function for Roots.jl
+        roots_func = u -> test_func.f(u, test_func.p)
+
+        # Warmup run to exclude compilation time
+        find_zero(roots_func, test_func.interval)
+
+        # Actual timing
+        time_roots = @elapsed begin
+            for i in 1:N_samples
+                root = find_zero(roots_func, test_func.interval)
+            end
+        end
+
+        # Calculate error using one solve
+        final_root = find_zero(roots_func, test_func.interval)
+        error_roots = abs(test_func.f(final_root, test_func.p))
+
+        println("Roots.jl: $(round(time_roots*1000, digits=2)) ms, Error: $(round(error_roots, sigdigits=3))")
+        push!(results, (
+            name = "Roots.jl", time = time_roots, error = error_roots, success = true))
+    catch e
+        println("Roots.jl: FAILED - $e")
+        push!(results, (name = "Roots.jl", time = Inf, error = Inf, success = false))
+    end
+
+    # Test all algorithms
+    for alg_info in all_algorithms
+        try
+            # Warmup run to exclude compilation time
+            prob_warmup = IntervalNonlinearProblem{false}(
+                IntervalNonlinearFunction{false}(test_func.f),
+                test_func.interval, test_func.p)
+            solve(prob_warmup, alg_info.alg())
+
+            # Actual timing
+            time_taken = @elapsed begin
+                for i in 1:N_samples
+                    prob = IntervalNonlinearProblem{false}(
+                        IntervalNonlinearFunction{false}(test_func.f),
+                        test_func.interval, test_func.p)
+                    sol = solve(prob, alg_info.alg())
+                end
+            end
+
+            # Calculate error using one solve
+            prob_final = IntervalNonlinearProblem{false}(
+                IntervalNonlinearFunction{false}(test_func.f),
+                test_func.interval, test_func.p)
+            sol_final = solve(prob_final, alg_info.alg())
+            error_val = abs(test_func.f(sol_final.u, test_func.p))
+
+            println("$(alg_info.name): $(round(time_taken*1000, digits=2)) ms, Error: $(round(error_val, sigdigits=3))")
+            push!(results, (
+                name = alg_info.name, time = time_taken, error = error_val, success = true))
+        catch e
+            println("$(alg_info.name): FAILED - $e")
+            push!(results, (name = alg_info.name, time = Inf, error = Inf, success = false))
+        end
+    end
+
+    return results
+end
+
+# Run benchmarks on all test functions
+all_results = []
+for test_func in test_functions
+    results = benchmark_function(test_func, 10000)  # Increased N since we're using fixed parameters
+    push!(all_results, (func_name = test_func.name, results = results))
+end
+```
+
+## Performance Summary
+
+Let's create a summary table of the results:
+
+```julia
+using Printf
+
+function print_summary_table(all_results)
+    println("\n" * "="^80)
+    println("COMPREHENSIVE BENCHMARK SUMMARY")
+    println("="^80)
+
+    # Get all algorithm names
+    alg_names = unique([r.name for func_results in all_results
+                        for r in func_results.results])
+
+    # Print header
+    @printf "%-25s" "Function"
+    for alg in alg_names
+        @printf "%-15s" alg[1:min(14, length(alg))]
+    end
+    println()
+    println("-"^(25 + 15*length(alg_names)))
+
+    # Print results for each function
+    for func_result in all_results
+        @printf "%-25s" func_result.func_name[1:min(24, length(func_result.func_name))]
+
+        for alg in alg_names
+            # Find result for this algorithm
+            alg_result = findfirst(r -> r.name == alg, func_result.results)
+            if alg_result !== nothing
+                result = func_result.results[alg_result]
+                if result.success && result.time < 1.0  # Reasonable time limit
+                    @printf "%-15s" "$(round(result.time*1000, digits=1))ms"
+                else
+                    @printf "%-15s" "FAIL"
+                end
+            else
+                @printf "%-15s" "N/A"
+            end
+        end
+        println()
+    end
+
+    println("\n" * "="^80)
+    println("Notes:")
+    println("- Times shown in milliseconds for 10000 function evaluations")
+    println("- BNS = BracketingNonlinearSolve.jl, SNS = SimpleNonlinearSolve.jl")
+    println("- FAIL indicates algorithm failed or took excessive time")
+    println("- Compilation time excluded via warmup runs")
+    println("="^80)
+end
+
+print_summary_table(all_results)
+```
+
+## Accuracy Analysis
+
+Now let's examine the accuracy of each method:
+
+```julia
+function print_accuracy_table(all_results)
+    println("\n" * "="^80)
+    println("ACCURACY ANALYSIS (Absolute Error)")
+    println("="^80)
+
+    alg_names = unique([r.name for func_results in all_results
+                        for r in func_results.results])
+
+    # Print header
+    @printf "%-25s" "Function"
+    for alg in alg_names
+        @printf "%-15s" alg[1:min(14, length(alg))]
+    end
+    println()
+    println("-"^(25 + 15*length(alg_names)))
+
+    # Print results for each function
+    for func_result in all_results
+        @printf "%-25s" func_result.func_name[1:min(24, length(func_result.func_name))]
+
+        for alg in alg_names
+            alg_result = findfirst(r -> r.name == alg, func_result.results)
+            if alg_result !== nothing
+                result = func_result.results[alg_result]
+                if result.success && result.error < 1e10
+                    @printf "%-15s" "$(round(result.error, sigdigits=2))"
+                else
+                    @printf "%-15s" "FAIL"
+                end
+            else
+                @printf "%-15s" "N/A"
+            end
+        end
+        println()
+    end
+
+    println("="^80)
+end
+
+print_accuracy_table(all_results)
+```
+
+## Algorithm Rankings
+
+Finally, let's rank the algorithms by overall performance. Each of the three terms is
+scaled to lie in ``[0, 1]`` before weighting, so the stated weights are the actual
+weights:
+
+  - **success**: the fraction of the test functions whose solve returned without throwing;
+  - **speed**: per function, the time of the fastest successful method divided by this
+    method's time (1 for the fastest method, 0 for a failure), averaged over functions;
+  - **accuracy**: per function, ``\log_{10}(\text{error}) / \log_{10}(\epsilon)`` clamped
+    to ``[0, 1]``, i.e. how many of the roughly 16 decimal orders of magnitude between 1
+    and machine precision the residual has dropped (1 at machine precision or an exact
+    zero, 0 for an error of 1 or more, and for a failure), averaged over functions.
+
+```julia
+accuracy_digits(err) = isfinite(err) ?
+                       clamp(log10(max(err, eps())) / log10(eps()), 0.0, 1.0) : 0.0
+
+function rank_algorithms(all_results)
+    println("\n" * "="^78)
+    println("ALGORITHM RANKINGS")
+    println("="^78)
+
+    alg_names = unique([r.name for func_results in all_results
+                        for r in func_results.results])
+    nfuncs = length(all_results)
+    scores = Dict(alg => Dict(:success => 0.0, :speed => 0.0, :accuracy => 0.0)
+    for alg in alg_names)
+
+    for func_result in all_results
+        successful = filter(r -> r.success, func_result.results)
+        isempty(successful) && continue
+        t_best = minimum(r.time for r in successful)
+        for r in successful
+            scores[r.name][:success] += 1 / nfuncs
+            scores[r.name][:speed] += (t_best / r.time) / nfuncs
+            scores[r.name][:accuracy] += accuracy_digits(r.error) / nfuncs
+        end
+    end
+
+    algorithm_rankings = [(name = alg, success = s[:success], speed = s[:speed],
+                              accuracy = s[:accuracy],
+                              combined = 0.4 * s[:success] + 0.3 * s[:speed] +
+                                         0.3 * s[:accuracy])
+                          for (alg, s) in scores]
+    sort!(algorithm_rankings, by = x -> x.combined, rev = true)
+
+    println("Rank | Algorithm          | Success | Speed | Accuracy | Combined")
+    println("-"^78)
+    for (i, alg) in enumerate(algorithm_rankings)
+        @printf "%-4d | %-18s | %6.1f%% | %5.3f | %8.3f | %8.3f\n" i alg.name[1:min(18, length(alg.name))] (alg.success*100) alg.speed alg.accuracy alg.combined
+    end
+
+    println("="^78)
+    println("Combined = 0.4 × success + 0.3 × speed + 0.3 × accuracy (each term in [0, 1])")
+    return algorithm_rankings
+end
+
+algorithm_rankings = rank_algorithms(all_results)
+nothing
+```
+
+## Conclusion
+
+This extended benchmark suite measures the performance and accuracy of interval rootfinding algorithms on eight challenging test functions:
+
+ 1. a **Wilkinson-like polynomial** with several roots in the bracket,
+ 2. `sin(x) - 0.5x`, a **trigonometric function** with several roots,
+ 3. `exp(x) - 1 - x - x²/2`, an **exponential function** that is very flat near zero,
+ 4. `1/(x-0.5) - 2`, a **rational function** with a pole just outside the bracket,
+ 5. `log(x) - x + 2`, a **logarithmic function**,
+ 6. `sin(20x) + sin(x) + x`, a **highly oscillatory function**,
+ 7. `x³ - 2x² + x`, a **polynomial with a flat region** around its double root at `x = 1`,
+ 8. `x·sin(1/x) - 0.1`, which **oscillates increasingly fast** toward the left end of the bracket.
+
+The benchmark compares algorithms from both `BracketingNonlinearSolve.jl` and `SimpleNonlinearSolve.jl`, providing insights into:
+
+  - **Robustness**: Which algorithms handle challenging functions
+  - **Speed**: Computational efficiency across different problem types
+  - **Accuracy**: Precision of the found roots
+  - **Reliability**: Success rates across diverse test cases
+
+The verdict for this run, computed from the results above (absolute timings and the middle
+of the ranking depend on the machine, because speed carries a 30% weight):
+
+```julia
+failures = [(r.name, f.func_name) for f in all_results for r in f.results if !r.success]
+if isempty(failures)
+    println("All methods returned without throwing on all eight cases. ",
+        "See the accuracy table for residuals.")
+else
+    for (alg, func) in failures
+        println("$alg threw on $func")
+    end
+end
+ranked = [r.name for r in algorithm_rankings]
+println("Top three: ", join(ranked[1:3], ", "))
+println("Bottom three: ", join(ranked[(end - 2):end], ", "))
+```
+
 ```julia, echo = false
 using SciMLBenchmarks
 SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder], WEAVE_ARGS[:file])
 ```
+

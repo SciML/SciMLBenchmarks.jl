@@ -9,35 +9,38 @@ for handling large systems, since the system is both large enough that array
 handling matters, but `f` is cheap enough that it is not simply a game of
 calculating `f` as few times as possible. We will be mostly looking at the
 efficiency of the work-horse Dormand-Prince Order 4/5 Pairs: one from
-DifferentialEquations.jl (`DP5`), one from ODE.jl `rk45`, one from
-ODEInterface (Hairer's famous `dopri5`, and one from SUNDIALS' ARKODE suite.
+DifferentialEquations.jl (`DP5`), one from
+ODEInterface (Hairer's famous `dopri5`), and one from SUNDIALS' ARKODE suite.
 
 Also included is `Tsit5`. While all other ODE programs have gone with the
 traditional choice of using the Dormand-Prince 4/5 pair as the default,
-DifferentialEquations.jl uses `Tsit5` as one of the default algorithms. It's a
-very new (2011) and not widely known, but the theory and the implementation
-shows it's more efficient than DP5. Thus we include it just to show off how
+DifferentialEquations.jl uses `Tsit5` as one of the default algorithms. It is a
+relatively recent (2011) and not widely known method, but the theory and the implementation
+show it's more efficient than DP5. Thus we include it just to show off how
 re-designing a library from the ground up in a language for rapid code and
 rapid development has its advantages.
 
 ## Setup
 
 ```julia
-using OrdinaryDiffEq, Sundials, DiffEqDevTools, Plots, ODEInterfaceDiffEq, LSODA
+using OrdinaryDiffEq, OrdinaryDiffEqCore, Sundials, DiffEqDevTools, Plots, ODEInterfaceDiffEq, LSODA
+using OrdinaryDiffEqAdamsBashforthMoulton, OrdinaryDiffEqExtrapolation, OrdinaryDiffEqHighOrderRK, OrdinaryDiffEqLowOrderRK, OrdinaryDiffEqVerner
+using Polyester
+using SciMLLogging
 using Random
 Random.seed!(123)
 gr()
 # 2D Linear ODE
-function f(du,u,p,t)
-  @inbounds for i in eachindex(u)
-    du[i] = 1.01*u[i]
-  end
+function f(du, u, p, t)
+    @inbounds for i in eachindex(u)
+        du[i] = 1.01*u[i]
+    end
 end
-function f_analytic(u₀,p,t)
-  u₀*exp(1.01*t)
+function f_analytic(u₀, p, t)
+    u₀*exp(1.01*t)
 end
-tspan = (0.0,10.0)
-prob = ODEProblem(ODEFunction{true, SciMLBase.FullSpecialize}(f,analytic=f_analytic),rand(100,100),tspan)
+tspan = (0.0, 10.0)
+prob = ODEProblem(ODEFunction{true, SciMLBase.FullSpecialize}(f, analytic = f_analytic), rand(100, 100), tspan)
 
 abstols = 1.0 ./ 10.0 .^ (3:13)
 reltols = 1.0 ./ 10.0 .^ (0:10);
@@ -46,32 +49,33 @@ reltols = 1.0 ./ 10.0 .^ (0:10);
 ### Speed Baseline
 
 First a baseline. These are all testing the same Dormand-Prince order 5/4
-algorithm of each package. While all the same Runge-Kutta tableau, they exhibit
+algorithm of each package. While they all use the same Runge-Kutta tableau, they exhibit
 different behavior due to different choices of adaptive timestepping algorithms
-and tuning. First we will test with all extra saving features are turned off to
+and tuning. First we will test with all extra saving features turned off to
 put DifferentialEquations.jl in "speed mode".
 
 ```julia
 setups = [Dict(:alg=>DP5())
-          Dict(:alg=>ode45())
           Dict(:alg=>dopri5())
-          Dict(:alg=>ARKODE(Sundials.Explicit(),etable=Sundials.DORMAND_PRINCE_7_4_5))
+          Dict(:alg=>ARKODE(Sundials.Explicit(), etable = Sundials.DORMAND_PRINCE_7_4_5))
           Dict(:alg=>Tsit5())]
-solnames = ["OrdinaryDiffEq";"ODE";"ODEInterface";"Sundials ARKODE";"OrdinaryDiffEq Tsit5"]
-wp = WorkPrecisionSet(prob,abstols,reltols,setups;names=solnames,save_everystep=false,numruns=100)
+solnames = ["OrdinaryDiffEq"; "ODEInterface"; "Sundials ARKODE";
+            "OrdinaryDiffEq Tsit5"]
+wp = WorkPrecisionSet(
+    prob, abstols, reltols, setups; names = solnames, save_everystep = false, numruns = 100)
 plot(wp)
 ```
 
 ### Full Saving
 
 ```julia
-setups = [Dict(:alg=>DP5(),:dense=>false)
-          Dict(:alg=>ode45(),:dense=>false)
+setups = [Dict(:alg=>DP5(), :dense=>false)
           Dict(:alg=>dopri5()) # dense=false by default: no nonlinear interpolation
-          Dict(:alg=>ARKODE(Sundials.Explicit(),etable=Sundials.DORMAND_PRINCE_7_4_5),:dense=>false)
-          Dict(:alg=>Tsit5(),:dense=>false)]
-solnames = ["OrdinaryDiffEq";"ODE";"ODEInterface";"Sundials ARKODE";"OrdinaryDiffEq Tsit5"]
-wp = WorkPrecisionSet(prob,abstols,reltols,setups;names=solnames,numruns=100)
+          Dict(:alg=>ARKODE(Sundials.Explicit(), etable = Sundials.DORMAND_PRINCE_7_4_5), :dense=>false)
+          Dict(:alg=>Tsit5(), :dense=>false)]
+solnames = ["OrdinaryDiffEq"; "ODEInterface"; "Sundials ARKODE";
+            "OrdinaryDiffEq Tsit5"]
+wp = WorkPrecisionSet(prob, abstols, reltols, setups; names = solnames, numruns = 100)
 plot(wp)
 ```
 
@@ -82,12 +86,12 @@ timepoint the matrix of rates `k` has to be deep copied.
 
 ```julia
 setups = [Dict(:alg=>DP5())
-          Dict(:alg=>ode45())
           Dict(:alg=>dopri5())
-          Dict(:alg=>ARKODE(Sundials.Explicit(),etable=Sundials.DORMAND_PRINCE_7_4_5))
+          Dict(:alg=>ARKODE(Sundials.Explicit(), etable = Sundials.DORMAND_PRINCE_7_4_5))
           Dict(:alg=>Tsit5())]
-solnames = ["OrdinaryDiffEq";"ODE";"ODEInterface";"Sundials ARKODE";"OrdinaryDiffEq Tsit5"]
-wp = WorkPrecisionSet(prob,abstols,reltols,setups;names=solnames,numruns=100)
+solnames = ["OrdinaryDiffEq"; "ODEInterface"; "Sundials ARKODE";
+            "OrdinaryDiffEq Tsit5"]
+wp = WorkPrecisionSet(prob, abstols, reltols, setups; names = solnames, numruns = 100)
 plot(wp)
 ```
 
@@ -102,13 +106,13 @@ setups = [Dict(:alg=>DP5())
           Dict(:alg=>BS3())
           Dict(:alg=>BS5())
           Dict(:alg=>Tsit5())]
-wp = WorkPrecisionSet(prob,abstols,reltols,setups;save_everystep=false,numruns=100)
+wp = WorkPrecisionSet(prob, abstols, reltols, setups; save_everystep = false, numruns = 100)
 plot(wp)
 ```
 
 ## Higher Order
 
-Now let's see how OrdinaryDiffEq.jl fairs with some higher order algorithms:
+Now let's see how OrdinaryDiffEq.jl fares with some higher order algorithms:
 
 ```julia
 setups = [Dict(:alg=>DP5())
@@ -118,7 +122,7 @@ setups = [Dict(:alg=>DP5())
           Dict(:alg=>Vern8())
           Dict(:alg=>DP8())
           Dict(:alg=>Vern9())]
-wp = WorkPrecisionSet(prob,abstols,reltols,setups;save_everystep=false,numruns=100)
+wp = WorkPrecisionSet(prob, abstols, reltols, setups; save_everystep = false, numruns = 100)
 plot(wp)
 ```
 
@@ -130,43 +134,44 @@ Now we test OrdinaryDiffEq against the high order methods of the other packages:
 setups = [Dict(:alg=>DP5())
           Dict(:alg=>Vern7())
           Dict(:alg=>dop853())
-          Dict(:alg=>ode78())
           Dict(:alg=>odex())
           Dict(:alg=>lsoda())
           Dict(:alg=>ddeabm())
-          Dict(:alg=>ARKODE(Sundials.Explicit(),order=8))
+          Dict(:alg=>ARKODE(Sundials.Explicit(), order = 8))
           Dict(:alg=>CVODE_Adams())]
-wp = WorkPrecisionSet(prob,abstols,reltols,setups;save_everystep=false,numruns=100)
+wp = WorkPrecisionSet(prob, abstols, reltols, setups; save_everystep = false, numruns = 100)
 plot(wp)
 ```
 
 ## Interpolation Error
 
 Now we will look at the error using an interpolation measurement instead of at
-the timestepping points. Since the DifferentialEquations.jl algorithms have
-higher order interpolants than the ODE.jl algorithms, one would expect this
-would magnify the difference. First the order 4/5 comparison:
+the timestepping points. ODE.jl, whose methods use lower order interpolants, is
+not part of this benchmark's environment, so only the DifferentialEquations.jl
+methods are compared. First the order 4/5 comparison:
 
 ```julia
 setups = [Dict(:alg=>DP5())
           #Dict(:alg=>ode45())
           Dict(:alg=>Tsit5())]
-wp = WorkPrecisionSet(prob,abstols,reltols,setups;error_estimate=:L2,dense_errors=true,numruns=100)
+wp = WorkPrecisionSet(prob, abstols, reltols, setups; error_estimate = :L2,
+    dense_errors = true, numruns = 100)
 plot(wp)
 ```
 
 Note that all of ODE.jl uses a 3rd order Hermite interpolation, while the
-DifferentialEquations algorithms interpolations which are specialized to the
+DifferentialEquations.jl algorithms use interpolations which are specialized to the
 algorithm. For example, `DP5` and `Tsit5` both use "free" order 4
-interpolations, which are both as fast as the Hermite interpolation while
-achieving far less error. At higher order:
+interpolations, which are as fast as a Hermite interpolation while
+being of higher order. At higher order:
 
 ```julia
 setups = [Dict(:alg=>DP5())
           Dict(:alg=>Vern7())
           #Dict(:alg=>ode78())
           ]
-wp = WorkPrecisionSet(prob,abstols,reltols,setups;error_estimate=:L2,dense_errors=true,numruns=100)
+wp = WorkPrecisionSet(prob, abstols, reltols, setups; error_estimate = :L2,
+    dense_errors = true, numruns = 100)
 plot(wp)
 ```
 
@@ -178,15 +183,15 @@ the difference:
 ```julia
 abstols = 1.0 ./ 10.0 .^ (3:13)
 reltols = 1.0 ./ 10.0 .^ (0:10);
-dts = [1,1/2,1/4,1/10,1/20,1/40,1/60,1/80,1/100,1/140,1/240]
+dts = [1, 1/2, 1/4, 1/10, 1/20, 1/40, 1/60, 1/80, 1/100, 1/140, 1/240]
 setups = [Dict(:alg=>DP5())
-          Dict(:alg=>ode45())
           Dict(:alg=>dopri5())
-          Dict(:alg=>RK4(),:dts=>dts)
+          Dict(:alg=>RK4(), :dts=>dts)
           Dict(:alg=>Tsit5())]
-solnames = ["DifferentialEquations";"ODE";"ODEInterface";"DifferentialEquations RK4";"DifferentialEquations Tsit5"]
-wp = WorkPrecisionSet(prob,abstols,reltols,setups;names=solnames,
-                      save_everystep=false,verbose=false,numruns=100)
+solnames = ["DifferentialEquations"; "ODEInterface"; "DifferentialEquations RK4";
+            "DifferentialEquations Tsit5"]
+wp = WorkPrecisionSet(prob, abstols, reltols, setups; names = solnames,
+    save_everystep = false, verbose = SciMLLogging.None(), numruns = 100)
 plot(wp)
 ```
 
@@ -199,36 +204,51 @@ Adams-Bashforth-Moulton:
 setups = [Dict(:alg=>Tsit5())
           Dict(:alg=>Vern9())
           Dict(:alg=>VCABM())
-          Dict(:alg=>AitkenNeville(min_order=1, max_order=9, init_order=4, threading=true))
-          Dict(:alg=>ExtrapolationMidpointDeuflhard(min_order=1, max_order=9, init_order=4, threading=true))
-          Dict(:alg=>ExtrapolationMidpointHairerWanner(min_order=2, max_order=11, init_order=4, threading=true))]
-solnames = ["Tsit5","Vern9","VCABM","AitkenNeville","Midpoint Deuflhard","Midpoint Hairer Wanner"]
-wp = WorkPrecisionSet(prob,abstols,reltols,setups;names=solnames,
-                      save_everystep=false,verbose=false,numruns=100)
+          Dict(:alg=>AitkenNeville(min_order = 1, max_order = 9, init_order = 4, threading = true))
+          Dict(:alg=>ExtrapolationMidpointDeuflhard(
+              min_order = 1, max_order = 9, init_order = 4, threading = true))
+          Dict(:alg=>ExtrapolationMidpointHairerWanner(
+              min_order = 2, max_order = 11, init_order = 4, threading = true))]
+solnames = ["Tsit5", "Vern9", "VCABM", "AitkenNeville",
+    "Midpoint Deuflhard", "Midpoint Hairer Wanner"]
+wp = WorkPrecisionSet(prob, abstols, reltols, setups; names = solnames,
+    save_everystep = false, verbose = SciMLLogging.None(), numruns = 100)
 plot(wp)
 ```
 
 ```julia
-setups = [Dict(:alg=>ExtrapolationMidpointDeuflhard(min_order=1, max_order=9, init_order=9, threading=false))
-          Dict(:alg=>ExtrapolationMidpointHairerWanner(min_order=2, max_order=11, init_order=4, threading=false))
-          Dict(:alg=>ExtrapolationMidpointHairerWanner(min_order=2, max_order=11, init_order=4, threading=true))
-          Dict(:alg=>ExtrapolationMidpointHairerWanner(min_order=2, max_order=11, init_order=4, sequence = :romberg, threading=true))
-          Dict(:alg=>ExtrapolationMidpointHairerWanner(min_order=2, max_order=11, init_order=4, sequence = :bulirsch, threading=true))]
-solnames = ["Deuflhard","No threads","standard","Romberg","Bulirsch"]
-wp = WorkPrecisionSet(prob,abstols,reltols,setups;names=solnames,
-                      save_everystep=false,verbose=false,numruns=100)
+setups = [Dict(:alg=>ExtrapolationMidpointDeuflhard(
+              min_order = 1, max_order = 9, init_order = 9, threading = false))
+          Dict(:alg=>ExtrapolationMidpointHairerWanner(
+              min_order = 2, max_order = 11, init_order = 4, threading = false))
+          Dict(:alg=>ExtrapolationMidpointHairerWanner(
+              min_order = 2, max_order = 11, init_order = 4, threading = true))
+          Dict(:alg=>ExtrapolationMidpointHairerWanner(
+              min_order = 2, max_order = 11, init_order = 4,
+              sequence = :romberg, threading = true))
+          Dict(:alg=>ExtrapolationMidpointHairerWanner(
+              min_order = 2, max_order = 11, init_order = 4,
+              sequence = :bulirsch, threading = true))]
+solnames = ["Deuflhard", "No threads", "standard", "Romberg", "Bulirsch"]
+wp = WorkPrecisionSet(prob, abstols, reltols, setups; names = solnames,
+    save_everystep = false, verbose = SciMLLogging.None(), numruns = 100)
 plot(wp)
 ```
 
 ```julia
-setups = [Dict(:alg=>ExtrapolationMidpointHairerWanner(min_order=2, max_order=11, init_order=10, threading=true))
-          Dict(:alg=>ExtrapolationMidpointHairerWanner(min_order=2, max_order=11, init_order=4, threading=true))
-          Dict(:alg=>ExtrapolationMidpointHairerWanner(min_order=5, max_order=11, init_order=10, threading=true))
-          Dict(:alg=>ExtrapolationMidpointHairerWanner(min_order=2, max_order=15, init_order=10, threading=true))
-          Dict(:alg=>ExtrapolationMidpointHairerWanner(min_order=5, max_order=7, init_order=6, threading=true))]
-solnames = ["1","2","3","4","5"]
-wp = WorkPrecisionSet(prob,abstols,reltols,setups;names=solnames,
-                      save_everystep=false,verbose=false,numruns=100)
+setups = [Dict(:alg=>ExtrapolationMidpointHairerWanner(
+              min_order = 2, max_order = 11, init_order = 10, threading = true))
+          Dict(:alg=>ExtrapolationMidpointHairerWanner(
+              min_order = 2, max_order = 11, init_order = 4, threading = true))
+          Dict(:alg=>ExtrapolationMidpointHairerWanner(
+              min_order = 5, max_order = 11, init_order = 10, threading = true))
+          Dict(:alg=>ExtrapolationMidpointHairerWanner(
+              min_order = 2, max_order = 15, init_order = 10, threading = true))
+          Dict(:alg=>ExtrapolationMidpointHairerWanner(
+              min_order = 5, max_order = 7, init_order = 6, threading = true))]
+solnames = ["1", "2", "3", "4", "5"]
+wp = WorkPrecisionSet(prob, abstols, reltols, setups; names = solnames,
+    save_everystep = false, verbose = SciMLLogging.None(), numruns = 100)
 plot(wp)
 ```
 
@@ -239,16 +259,15 @@ reltols = 1.0 ./ 10.0 .^ (9:12)
 setups = [Dict(:alg=>Tsit5())
           Dict(:alg=>Vern9())
           Dict(:alg=>VCABM())
-          #Dict(:alg=>AitkenNeville(threading = OrdinaryDiffEq.PolyesterThreads()))
-          Dict(:alg=>ExtrapolationMidpointDeuflhard(threading = OrdinaryDiffEq.PolyesterThreads()))
-          Dict(:alg=>ExtrapolationMidpointHairerWanner(threading = OrdinaryDiffEq.PolyesterThreads()))
+          #Dict(:alg=>AitkenNeville(threading = OrdinaryDiffEqCore.PolyesterThreads()))
+          Dict(:alg=>ExtrapolationMidpointDeuflhard(threading = OrdinaryDiffEqCore.PolyesterThreads()))
+          Dict(:alg=>ExtrapolationMidpointHairerWanner(threading = OrdinaryDiffEqCore.PolyesterThreads()))
           Dict(:alg=>odex())
           Dict(:alg=>dop853())
-          Dict(:alg=>CVODE_Adams())
-          ]
+          Dict(:alg=>CVODE_Adams())]
 
-wp = WorkPrecisionSet(prob,abstols,reltols,setups;
-                      save_everystep=false,verbose=false,numruns=100)
+wp = WorkPrecisionSet(prob, abstols, reltols, setups;
+    save_everystep = false, verbose = SciMLLogging.None(), numruns = 100)
 plot(wp)
 ```
 
@@ -262,7 +281,10 @@ far in the lead, many times an order of magnitude faster than the competitors.
 for scientific computing in floating point range. These along with many other
 benchmarks are why these algorithms were chosen as part of the defaults.
 
+Benchmarks generated with GitHub Actions CI.
+
 ```julia, echo = false
 using SciMLBenchmarks
-SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder],WEAVE_ARGS[:file])
+SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder], WEAVE_ARGS[:file])
 ```
+

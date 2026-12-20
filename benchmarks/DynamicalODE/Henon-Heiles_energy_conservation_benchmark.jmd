@@ -5,39 +5,42 @@ author: Sebastian Micluța-Câmpeanu, Chris Rackauckas
 
 In this notebook we will study the energy conservation properties of several high-order methods
 for the [Hénon-Heiles system](https://en.wikipedia.org/wiki/H%C3%A9non%E2%80%93Heiles_system).
-We will se how the energy error behaves at very tight tolerances and how different techniques,
+We will see how the energy error behaves at very tight tolerances and how different techniques,
 such as using symplectic solvers or manifold projections, benchmark against each other.
 The Hamiltonian for this system is given by:
 
-$$\mathcal{H}=\frac{1}{2}(p_1^2 + p_2^2) + \frac{1}{2}\left(q_1^2 + q_2^2 + 2q_1^2 q_2 - \frac{2}{3}q_2^3\right)$$
-
+```math
+\mathcal{H}=\frac{1}{2}(p_1^2 + p_2^2) + \frac{1}{2}\left(q_1^2 + q_2^2 + 2q_1^2 q_2 - \frac{2}{3}q_2^3\right)
+```
 We will also compare the in place approach with the out of place approach by using `Array`s
 (for the in place version) and `StaticArrays` (for out of place versions).
 In order to separate these two, we will use `iip` for the in-place names and `oop` for out of place ones.
 
 ```julia
 using OrdinaryDiffEq, Plots, DiffEqCallbacks
+using OrdinaryDiffEqRKN, OrdinaryDiffEqSymplecticRK
+using OrdinaryDiffEqTaylorSeries
 using SciMLBenchmarks
 using TaylorIntegration, LinearAlgebra, StaticArrays
-gr(fmt=:png)
-default(fmt=:png)
+gr(fmt = :png)
+default(fmt = :png)
 
 T(p) = 1//2 * norm(p)^2
-V(q) = 1//2 * (q[1]^2 + q[2]^2 + 2q[1]^2 * q[2]- 2//3 * q[2]^3)
-H(p,q, params) = T(p) + V(q)
+V(q) = 1//2 * (q[1]^2 + q[2]^2 + 2q[1]^2 * q[2]-2//3 * q[2]^3)
+H(p, q, params) = T(p) + V(q)
 
-function iip_dq(dq,p,q,params,t)
+function iip_dq(dq, p, q, params, t)
     dq[1] = p[1]
     dq[2] = p[2]
 end
 
-function iip_dp(dp,p,q,params,t)
+function iip_dp(dp, p, q, params, t)
     dp[1] = -q[1] * (1 + 2q[2])
     dp[2] = -q[2] - (q[1]^2 - q[2]^2)
 end
 
-const iip_q0 = [0.1, 0.]
-const iip_p0 = [0., 0.5]
+const iip_q0 = [0.1, 0.0]
+const iip_p0 = [0.0, 0.5]
 
 function oop_dq(p, q, params, t)
     p
@@ -49,17 +52,32 @@ function oop_dp(p, q, params, t)
     @SVector [dp1, dp2]
 end
 
-const oop_q0 = @SVector [0.1, 0.]
-const oop_p0 = @SVector [0., 0.5]
+const oop_q0 = @SVector [0.1, 0.0]
+const oop_p0 = @SVector [0.0, 0.5]
 
 function hamilton(du, u, p, t)
-    dq, q = @views u[3:4], du[3:4]
-    dp, p = @views u[1:2], du[1:2]
+    dq, q = @views du[3:4], u[3:4]
+    dp, p = @views du[1:2], u[1:2]
 
     dp[1] = -q[1] * (1 + 2q[2])
     dp[2] = -q[2] - (q[1]^2 - q[2]^2)
     dq .= p
 
+    return nothing
+end
+
+let u = vcat(iip_p0, iip_q0), du = fill(NaN, 4)
+    u_before = copy(u)
+    hamilton(du, u, nothing, 0.0)
+    @assert u == u_before "hamilton must not mutate its input state"
+    @assert du ≈ [-0.1, -0.01, 0.0, 0.5] "hamilton returned an incorrect derivative"
+end
+
+function hamilton_taylor!(du, u, p, t)
+    du[1] = -u[3] * (1 + 2u[4])
+    du[2] = -u[4] - (u[3]^2 - u[4]^2)
+    du[3] = u[1]
+    du[4] = u[2]
     return nothing
 end
 
@@ -71,12 +89,12 @@ end
 function g_jacobian(J, u, p)
     J[1, 1] = u[1]
     J[1, 2] = u[2]
-    J[1, 3] = u[3]
-    J[1, 4] = u[4]
+    J[1, 3] = u[3] * (1 + 2u[4])
+    J[1, 4] = u[4] + u[3]^2 - u[4]^2
     J[2:4, :] .= 0
 end
 
-const cb = ManifoldProjection(g, manifold_jacobian=g_jacobian, nlopts=Dict(:ftol => 1e-13))
+const cb = ManifoldProjection(g, manifold_jacobian = g_jacobian, nlopts = Dict(:ftol => 1e-13))
 
 const E = H(iip_p0, iip_q0, nothing)
 ```
@@ -84,131 +102,159 @@ const E = H(iip_p0, iip_q0, nothing)
 For the comparison we will use the following function
 
 ```julia
-energy_err(sol) = map(i -> H([sol[1, i], sol[2, i]], [sol[3, i], sol[4, i]], nothing) - E, 1:length(sol.u))
-abs_energy_err(sol) = [abs.(H([sol[1, j], sol[2, j]], [sol[3, j], sol[4, j]], nothing) - E) for j=1:length(sol.u)]
+function energy_err(sol)
+    map(i -> H([sol[1, i], sol[2, i]], [sol[3, i], sol[4, i]], nothing) - E, 1:length(sol.u))
+end
+function abs_energy_err(sol)
+    [abs.(H([sol[1, j], sol[2, j]], [sol[3, j], sol[4, j]], nothing) - E)
+     for j in 1:length(sol.u)]
+end
 
-function compare(mode=:inplace, all=true, plt=nothing; tmax=1e2)
+function compare(mode = :inplace, all = true, plt = nothing; tmax = 1e2)
     if mode == :inplace
-        prob = DynamicalODEProblem(iip_dp, iip_dq, iip_p0, iip_q0, (0., tmax))
+        prob = DynamicalODEProblem(iip_dp, iip_dq, iip_p0, iip_q0, (0.0, tmax))
     else
-        prob = DynamicalODEProblem(oop_dp, oop_dq, oop_p0, oop_q0, (0., tmax))
+        prob = DynamicalODEProblem(oop_dp, oop_dq, oop_p0, oop_q0, (0.0, tmax))
     end
-    prob_linear = ODEProblem(hamilton, vcat(iip_p0, iip_q0), (0., tmax))
+    prob_linear = ODEProblem(hamilton, vcat(iip_p0, iip_q0), (0.0, tmax))
+    prob_taylor = ODEProblem{true, SciMLBase.FullSpecialize}(
+        hamilton_taylor!, vcat(iip_p0, iip_q0), (0.0, tmax))
 
-    GC.gc()
-    (mode == :inplace && all) && @time sol1 = solve(prob, Vern9(), callback=cb, abstol=1e-14, reltol=1e-14)
-    GC.gc()
-    @time sol2 = solve(prob, KahanLi8(), dt=1e-2, maxiters=1e10)
-    GC.gc()
-    @time sol3 = solve(prob, SofSpa10(), dt=1e-2, maxiters=1e8)
-    GC.gc()
-    @time sol4 = solve(prob, Vern9(), abstol=1e-14, reltol=1e-14)
-    GC.gc()
-    @time sol5 = solve(prob, DPRKN12(), abstol=1e-14, reltol=1e-14)
-    GC.gc()
-    (mode == :inplace && all) && @time sol6 = solve(prob_linear, TaylorMethod(50), abstol=1e-20)
+    # Cap saved points so energy-error plots stay CI-friendly. Default
+    # save_everystep+dense at tmax=5e4 stores ~5e6 states per symplectic
+    # solve and Plots.jl of multi-million-point series is what pinned the
+    # self-hosted runner for multi-day runs (see CI run 30654781033).
+    nsave = clamp(Int(round(tmax)) + 1, 101, 1001)
+    saveat = range(0.0, tmax; length = nsave)
+    common = (; dense = false, saveat)
 
-    (mode == :inplace && all) && println("Vern9 + ManifoldProjection max energy error:\t" * "$(maximum(abs_energy_err(sol1)))\tin\t$(length(sol1.u))\tsteps.")
+    # Energy is read from an untimed rerun whose saved points are accepted steps.
+    function timed_solve(p, alg; kw...)
+        GC.gc()
+        @time sol = solve(p, alg; common..., kw...)
+        @assert SciMLBase.successful_retcode(sol) && sol.t[end] == tmax
+        sol = solve(p, alg; common..., tstops = saveat, kw...)
+        @assert SciMLBase.successful_retcode(sol) && sol.t[end] == tmax
+        return sol
+    end
+
+    (mode == :inplace && all) &&
+        (sol1 = timed_solve(prob, Vern9(), callback = cb, abstol = 1e-14, reltol = 1e-14))
+    sol2 = timed_solve(prob, KahanLi8(), dt = 1e-2, maxiters = 1e7)
+    sol3 = timed_solve(prob, SofSpa10(), dt = 1e-2, maxiters = 1e7)
+    sol4 = timed_solve(prob, Vern9(), abstol = 1e-14, reltol = 1e-14)
+    sol5 = timed_solve(prob, DPRKN12(), abstol = 1e-14, reltol = 1e-14)
+    (mode == :inplace && all) &&
+        (sol6 = timed_solve(prob_linear, TaylorMethod(50), abstol = 1e-20))
+    (mode == :inplace && all) &&
+        (sol7 = timed_solve(prob_taylor, ExplicitTaylor(order = Val(8)),
+            abstol = 1e-14, reltol = 1e-14))
+
+    (mode == :inplace && all) && println("Vern9 + ManifoldProjection max energy error:\t" *
+            "$(maximum(abs_energy_err(sol1)))\tin\t$(length(sol1.u))\tsteps.")
     println("KahanLi8 max energy error:\t\t\t$(maximum(abs_energy_err(sol2)))\tin\t$(length(sol2.u))\tsteps.")
     println("SofSpa10 max energy error:\t\t\t$(maximum(abs_energy_err(sol3)))\tin\t$(length(sol3.u))\tsteps.")
     println("Vern9 max energy error:\t\t\t\t$(maximum(abs_energy_err(sol4)))\tin\t$(length(sol4.u))\tsteps.")
     println("DPRKN12 max energy error:\t\t\t$(maximum(abs_energy_err(sol5)))\tin\t$(length(sol5.u))\tsteps.")
-    (mode == :inplace && all) && println("TaylorMethod max energy error:\t\t\t$(maximum(abs_energy_err(sol6)))\tin\t$(length(sol6.u))\tsteps.")
+    (mode == :inplace && all) &&
+        println("TaylorMethod max energy error:\t\t\t$(maximum(abs_energy_err(sol6)))\tin\t$(length(sol6.u))\tsteps.")
+    (mode == :inplace && all) &&
+        println("ExplicitTaylor max energy error:\t\t\t$(maximum(abs_energy_err(sol7)))\tin\t$(length(sol7.u))\tsteps.")
 
     if plt === nothing
-        plt = plot(xlabel="t", ylabel="Energy error")
+        plt = plot(xlabel = "t", ylabel = "Energy error")
     end
-    (mode == :inplace && all) && plot!(sol1.t, energy_err(sol1), label="Vern9 + ManifoldProjection")
-    plot!(sol2.t, energy_err(sol2), label="KahanLi8", ls=mode == :inplace ? :solid : :dash)
-    plot!(sol3.t, energy_err(sol3), label="SofSpa10", ls=mode == :inplace ? :solid : :dash)
-    plot!(sol4.t, energy_err(sol4), label="Vern9", ls=mode == :inplace ? :solid : :dash)
-    plot!(sol5.t, energy_err(sol5), label="DPRKN12", ls=mode == :inplace ? :solid : :dash)
-    (mode == :inplace && all) && plot!(sol6.t, energy_err(sol6), label="TaylorMethod")
+    (mode == :inplace && all) &&
+        plot!(sol1.t, energy_err(sol1), label = "Vern9 + ManifoldProjection")
+    plot!(sol2.t, energy_err(sol2), label = "KahanLi8", ls = mode == :inplace ? :solid :
+                                                             :dash)
+    plot!(sol3.t, energy_err(sol3), label = "SofSpa10", ls = mode == :inplace ? :solid :
+                                                             :dash)
+    plot!(sol4.t, energy_err(sol4), label = "Vern9", ls = mode == :inplace ? :solid : :dash)
+    plot!(sol5.t, energy_err(sol5), label = "DPRKN12", ls = mode == :inplace ? :solid :
+                                                            :dash)
+    (mode == :inplace && all) && plot!(sol6.t, energy_err(sol6), label = "TaylorMethod")
+    (mode == :inplace && all) && plot!(sol7.t, energy_err(sol7), label = "ExplicitTaylor")
 
     return plt
 end
 ```
 
-The `mode` argument choses between the in place approach
-and the out of place one. The `all` parameter is used to compare only the integrators that support both
-the in place and the out of place versions (we reffer here only to the 6 high order methods chosen bellow).
+The `mode` argument chooses between the in place approach
+and the out of place one. With `all = false`, only the integrators that support both
+the in place and the out of place versions are compared.
 The `plt` argument can be used to overlay the results over a previous plot and the `tmax` keyword determines
 the simulation time.
 
 Note:
-1. The `Vern9` method is used with `ODEProblem` because of performance issues with `ArrayPartition` indexing which manifest for `DynamicalODEProblem`.
-2. The `NLsolve` call used by `ManifoldProjection` was modified to use `ftol=1e-13` in order to obtain a very low energy error.
+
+ 1. The `Vern9` method is used with `ODEProblem` because of performance issues with `ArrayPartition` indexing which manifest for `DynamicalODEProblem`.
+ 2. The `NLsolve` call used by `ManifoldProjection` was modified to use `ftol=1e-13` in order to obtain a very low energy error.
 
 Here are the results of the comparisons between the in place methods:
 
 ```julia
-compare(tmax=1e2)
+compare(tmax = 1e2)
 ```
 
 ```julia
-compare(tmax=1e3)
+compare(tmax = 1e3)
 ```
 
 ```julia
-compare(tmax=1e4)
-```
-
-```julia
-compare(tmax=5e4)
+# Long-horizon comparison without Taylor / ExplicitTaylor / ManifoldProjection
+# (those are the expensive paths; energy-trend story is carried by the symplectic
+# and high-order RK methods already).
+compare(:inplace, false; tmax = 1e4)
 ```
 
 We can see that as the simulation time increases, the energy error increases. For this particular example
-the energy error for all the methods is comparable. For relatively short simulation times,
-if a highly accurate solution is required, the symplectic method is not recommended as
-its energy error fluctuations are larger than for other methods.
-An other thing to notice is the fact that the two versions of `Vern9` behave identically, as expected,
-until the energy error set by `ftol` is reached.
+the maximum energy error of all the methods is at the level of $10^{-16}$–$10^{-13}$.
+The energy is measured at the `saveat` points, which are also passed as `tstops` so that every
+sample is an accepted step rather than an interpolated value.
+If a highly accurate solution is required, the symplectic methods are not recommended, as
+their maximum energy error is larger than that of `Vern9` and `DPRKN12`.
+Another thing to notice is that the two versions of `Vern9` give identical maximum energy errors,
+since the energy error of `Vern9` stays below the `ftol` used by the projection.
 
-We will now compare the in place with the out of place versions. In the plots bellow we will use
+We will now compare the in place with the out of place versions. In the plots below we will use
 a dashed line for the out of place versions.
 
 ```julia
-function in_vs_out(;all=false, tmax=1e2)
+function in_vs_out(; all = false, tmax = 1e2)
     println("In place versions:")
-    plt = compare(:inplace, all, tmax=tmax)
+    plt = compare(:inplace, all, tmax = tmax)
     println("\nOut of place versions:")
-    plt = compare(:oop, false, plt; tmax=tmax)
+    plt = compare(:oop, false, plt; tmax = tmax)
 end
 ```
 
-First, here is a summary of all the available methods for `tmax = 1e3`:
+First, here is a summary of all the available methods for `tmax = 1e2`
+(kept short so Taylor / ExplicitTaylor stay in the CI budget):
 
 ```julia
-in_vs_out(all=true, tmax=1e3)
+in_vs_out(all = true, tmax = 1e2)
 ```
 
 Now we will compare the in place and the out of place versions, but only for the integrators
 that are compatible with `StaticArrays`
 
 ```julia
-in_vs_out(tmax=1e2)
+in_vs_out(tmax = 1e2)
 ```
 
 ```julia
-in_vs_out(tmax=1e3)
+in_vs_out(tmax = 1e3)
 ```
 
-```julia
-in_vs_out(tmax=1e4)
-```
-
-```julia
-in_vs_out(tmax=5e4)
-```
-
-As we see from the above comparisons, the `StaticArray` versions are significantly faster and use less memory.
-The speedup provided for the out of place version is more proeminent at larger values for `tmax`.
-We can see again that if the simulation time is increased, the energy error of the symplectic methods
-is less noticeable compared to the rest of the methods.
+As we see from the `StaticArrays`-only comparisons above, the out of place versions are faster and use much less memory
+(the out of place timings in the first summary are dominated by compilation).
+In the latest run the speedup is about 2x for `DPRKN12`, about 3x for the symplectic methods and
+about 5x for `Vern9`, and it is similar at `tmax = 1e2` and `tmax = 1e3`.
 
 The benchmarks were performed on a machine with
 
 ```julia, echo = false
 using SciMLBenchmarks
-SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder],WEAVE_ARGS[:file])
+SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder], WEAVE_ARGS[:file])
 ```
