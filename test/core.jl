@@ -317,11 +317,11 @@ end
         process = run(pipeline(ignorestatus(cmd); stdout = output))
         @test process.exitcode == 0
         @test String(take!(output)) == """
-        Published on attempt 4.
-        Failed to push to SciMLBenchmarksOutput after 2 attempts.
-        Retried concurrent publishes from one clone and kept every page.
-        Skipping publish output test: sshd is unavailable.
-        """
+            Published on attempt 4.
+            Failed to push to SciMLBenchmarksOutput after 2 attempts.
+            Retried concurrent publishes from one clone and kept every page.
+            Skipping publish output test: sshd is unavailable.
+            """
     end
 end
 
