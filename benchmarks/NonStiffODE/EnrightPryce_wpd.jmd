@@ -5,12 +5,15 @@ author: Utkarsh, Chris Rackauckas
 
 ## Enright-Pryce Suite
 
-The purpose of this benchmark is to test explicit Runge-Kutta methods on the Enright-Pryce test suite, a collection of non-stiff ODE problems designed for testing numerical integrators.
+The purpose of this benchmark is to test explicit Runge-Kutta methods (including
+SIMD variants where supported) on the Enright-Pryce non-stiff ODE test suite
+using `DiffEqDevTools.autobenchmark`.
 
 ```julia
 using OrdinaryDiffEq, ParameterizedFunctions, ODEInterface,
       ODEInterfaceDiffEq, LSODA, Sundials, DiffEqDevTools,
       StaticArrays, OrdinaryDiffEqSIMDRK
+using SciMLLogging
 using Plots
 gr()
 
@@ -19,28 +22,33 @@ include(joinpath(@__DIR__, "enright_pryce.jl"))
 
 abstols = 1.0 ./ 10.0 .^ (6:13)
 reltols = 1.0 ./ 10.0 .^ (3:10)
-```
 
-### SIMD Algorithms
-
-```julia
-simdrkalgs = [
-    Dict(:alg=>MER5v2()),
-    Dict(:alg=>MER6v2()),
-    Dict(:alg=>RK6v4())
-]
-```
-
-### Low Order Setup
-
-```julia
-setups = [
-    Dict(:alg=>Tsit5()),
-    Dict(:alg=>Vern6()),
-    Dict(:alg=>Vern7()),
-    Dict(:alg=>Vern9()),
-    simdrkalgs...
-]
+function run_ep(prob, title; include_simd = true)
+    test_sol = solve(prob, Vern9(), abstol = 1 / 10^14, reltol = 1 / 10^14)
+    profile = NonstiffODE(
+        coverage = :recommended,
+        outputs = (:endpoint,),
+        external = :none,
+        include_static = false,
+        include_simd = include_simd,
+        include_sdc = false,
+        include_tuning = false,
+        abstols = abstols,
+        reltols = reltols,
+        numruns = 100,
+        maxiters = 10000,
+    )
+    report = autobenchmark(
+        prob, profile;
+        reference = test_sol,
+        env = @__MODULE__,
+        best_ranking = :pareto,
+        problem_name = title,
+        verbose = SciMLLogging.None(),
+    )
+    display(plot(autoplot(report)["family_explicit_rk"]; title = title))
+    return nothing
+end
 ```
 
 ## Non-Stiff NA Problems
@@ -48,37 +56,25 @@ setups = [
 ### NA1
 
 ```julia
-prob = NA_PROBLEMS[1]
-test_sol = solve(prob, Vern9(), abstol=1/10^14, reltol=1/10^14)
-wp = WorkPrecisionSet(prob, abstols, reltols, setups; appxsol=test_sol, save_everystep=false, numruns=100)
-plot(wp; title="NA1")
+run_ep(NA_PROBLEMS[1], "NA1")
 ```
 
 ### NA2
 
 ```julia
-prob = NA_PROBLEMS[2]
-test_sol = solve(prob, Vern9(), abstol=1/10^14, reltol=1/10^14)
-wp = WorkPrecisionSet(prob, abstols, reltols, setups; appxsol=test_sol, save_everystep=false, numruns=100)
-plot(wp; title="NA2")
+run_ep(NA_PROBLEMS[2], "NA2")
 ```
 
 ### NA4
 
 ```julia
-prob = NA_PROBLEMS[4]
-test_sol = solve(prob, Vern9(), abstol=1/10^14, reltol=1/10^14)
-wp = WorkPrecisionSet(prob, abstols, reltols, setups; appxsol=test_sol, save_everystep=false, numruns=100)
-plot(wp; title="NA4")
+run_ep(NA_PROBLEMS[4], "NA4")
 ```
 
 ### NA5
 
 ```julia
-prob = NA_PROBLEMS[5]
-test_sol = solve(prob, Vern9(), abstol=1/10^14, reltol=1/10^14)
-wp = WorkPrecisionSet(prob, abstols, reltols, setups; appxsol=test_sol, save_everystep=false, numruns=100)
-plot(wp; title="NA5")
+run_ep(NA_PROBLEMS[5], "NA5")
 ```
 
 ## Non-Stiff NB Problems
@@ -86,37 +82,25 @@ plot(wp; title="NA5")
 ### NB1
 
 ```julia
-prob = NB_PROBLEMS[1]
-test_sol = solve(prob, Vern9(), abstol=1/10^14, reltol=1/10^14)
-wp = WorkPrecisionSet(prob, abstols, reltols, setups; appxsol=test_sol, save_everystep=false, numruns=100)
-plot(wp; title="NB1")
+run_ep(NB_PROBLEMS[1], "NB1")
 ```
 
 ### NB2
 
 ```julia
-prob = NB_PROBLEMS[2]
-test_sol = solve(prob, Vern9(), abstol=1/10^14, reltol=1/10^14)
-wp = WorkPrecisionSet(prob, abstols, reltols, setups; appxsol=test_sol, save_everystep=false, numruns=100)
-plot(wp; title="NB2")
+run_ep(NB_PROBLEMS[2], "NB2")
 ```
 
 ### NB3
 
 ```julia
-prob = NB_PROBLEMS[3]
-test_sol = solve(prob, Vern9(), abstol=1/10^14, reltol=1/10^14)
-wp = WorkPrecisionSet(prob, abstols, reltols, setups; appxsol=test_sol, save_everystep=false, numruns=100)
-plot(wp; title="NB3")
+run_ep(NB_PROBLEMS[3], "NB3")
 ```
 
 ### NB5
 
 ```julia
-prob = NB_PROBLEMS[5]
-test_sol = solve(prob, Vern9(), abstol=1/10^14, reltol=1/10^14)
-wp = WorkPrecisionSet(prob, abstols, reltols, setups; appxsol=test_sol, save_everystep=false, numruns=100)
-plot(wp; title="NB5")
+run_ep(NB_PROBLEMS[5], "NB5")
 ```
 
 ## Non-Stiff NC Problems
@@ -124,100 +108,64 @@ plot(wp; title="NB5")
 ### NC1
 
 ```julia
-prob = NC_PROBLEMS[1]
-test_sol = solve(prob, Vern9(), abstol=1/10^14, reltol=1/10^14)
-wp = WorkPrecisionSet(prob, abstols, reltols, setups; appxsol=test_sol, save_everystep=false, numruns=100)
-plot(wp; title="NC1")
+run_ep(NC_PROBLEMS[1], "NC1")
 ```
 
 ### NC2
 
 ```julia
-prob = NC_PROBLEMS[2]
-test_sol = solve(prob, Vern9(), abstol=1/10^14, reltol=1/10^14)
-wp = WorkPrecisionSet(prob, abstols, reltols, setups; appxsol=test_sol, save_everystep=false, numruns=100)
-plot(wp; title="NC2")
+run_ep(NC_PROBLEMS[2], "NC2")
 ```
 
 ### NC3
 
 ```julia
-prob = NC_PROBLEMS[3]
-test_sol = solve(prob, Vern9(), abstol=1/10^14, reltol=1/10^14)
-wp = WorkPrecisionSet(prob, abstols, reltols, setups; appxsol=test_sol, save_everystep=false, numruns=100)
-plot(wp; title="NC3")
+run_ep(NC_PROBLEMS[3], "NC3")
 ```
 
 ### NC4
 
 ```julia
-prob = NC_PROBLEMS[4]
-test_sol = solve(prob, Vern9(), abstol=1/10^14, reltol=1/10^14)
-wp = WorkPrecisionSet(prob, abstols, reltols, setups; appxsol=test_sol, save_everystep=false, numruns=100)
-plot(wp; title="NC4")
+run_ep(NC_PROBLEMS[4], "NC4")
 ```
 
 ## Non-Stiff ND Problems
 
 The ND suite uses `sqrt` in the RHS, which triggers a `StackOverflowError` via
 `NaNMath.sqrt(::VectorizationBase.Vec)` when combined with the SIMD-RK stack.
-Use the non-SIMD subset of `setups` for these problems.
-
-```julia
-setups_nd = [
-    Dict(:alg=>Tsit5()),
-    Dict(:alg=>Vern6()),
-    Dict(:alg=>Vern7()),
-    Dict(:alg=>Vern9())
-]
-```
+Disable SIMD variants for these problems.
 
 ### ND1
 
 ```julia
-prob = ND_PROBLEMS[1]
-test_sol = solve(prob, Vern9(), abstol=1/10^14, reltol=1/10^14)
-wp = WorkPrecisionSet(prob, abstols, reltols, setups_nd; appxsol=test_sol, save_everystep=false, numruns=100)
-plot(wp; title="ND1")
+run_ep(ND_PROBLEMS[1], "ND1"; include_simd = false)
 ```
 
 ### ND2
 
 ```julia
-prob = ND_PROBLEMS[2]
-test_sol = solve(prob, Vern9(), abstol=1/10^14, reltol=1/10^14)
-wp = WorkPrecisionSet(prob, abstols, reltols, setups_nd; appxsol=test_sol, save_everystep=false, numruns=100)
-plot(wp; title="ND2")
+run_ep(ND_PROBLEMS[2], "ND2"; include_simd = false)
 ```
 
 ### ND3
 
 ```julia
-prob = ND_PROBLEMS[3]
-test_sol = solve(prob, Vern9(), abstol=1/10^14, reltol=1/10^14)
-wp = WorkPrecisionSet(prob, abstols, reltols, setups_nd; appxsol=test_sol, save_everystep=false, numruns=100)
-plot(wp; title="ND3")
+run_ep(ND_PROBLEMS[3], "ND3"; include_simd = false)
 ```
 
 ### ND4
 
 ```julia
-prob = ND_PROBLEMS[4]
-test_sol = solve(prob, Vern9(), abstol=1/10^14, reltol=1/10^14)
-wp = WorkPrecisionSet(prob, abstols, reltols, setups_nd; appxsol=test_sol, save_everystep=false, numruns=100)
-plot(wp; title="ND4")
+run_ep(ND_PROBLEMS[4], "ND4"; include_simd = false)
 ```
 
 ### ND5
 
 ```julia
-prob = ND_PROBLEMS[5]
-test_sol = solve(prob, Vern9(), abstol=1/10^14, reltol=1/10^14)
-wp = WorkPrecisionSet(prob, abstols, reltols, setups_nd; appxsol=test_sol, save_everystep=false, numruns=100)
-plot(wp; title="ND5")
+run_ep(ND_PROBLEMS[5], "ND5"; include_simd = false)
 ```
 
 ```julia{echo=false}
 using SciMLBenchmarks
-SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder],WEAVE_ARGS[:file])
+SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder], WEAVE_ARGS[:file])
 ```
