@@ -2,41 +2,39 @@
 title: Lotka-Volterra SDE Bayesian Parameter Estimation Benchmarks
 author: Arpan Chakraborty, Chris Rackauckas
 ---
+
 ## Parameter Estimation of Stochastic Lotka-Volterra using Turing.jl
-For ODEs, the likelihood given parameters is exact. For SDEs, the true
-transition density p(X_{t+1} | X_t, θ) is generally intractable. We use
-the Euler-Maruyama pseudo-likelihood as an approximation:
-    p_EM(X_{t+1} | X_t, θ) ≈ N(X_t + f(X_t,θ)Δt, g(X_t,θ)²Δt)
-This benchmark compares Bayesian MCMC (Turing) against MLE optimization on
-the same pseudo-likelihood, asking whether the Bayesian approach gives better
-uncertainty quantification for stochastic dynamical systems.
+
+For SDEs the transition density `p(X_{t+Δt} | X_t, θ)` is generally intractable.
+When the process is observed densely, the Euler-Maruyama (EM) pseudo-likelihood
+is a standard approximation:
+
+```math
+p_{EM}(X_{t+\Delta t} \mid X_t, \theta) = \mathcal{N}\big(X_t + f(X_t,\theta)\Delta t,\; g(X_t,\theta)^2 \Delta t\big)
+```
+
+This benchmark applies the **same** EM pseudo-likelihood in two ways: Bayesian
+inference with NUTS (Turing.jl) and maximum likelihood with L-BFGS. Both use a
+deterministic objective, so NUTS and L-BFGS are valid on it. The latent path is
+observed without measurement noise at a fine time step (`Δt = 0.05`), which is
+the regime where the EM approximation is reasonable.
 
 ```julia
-using Turing, StochasticDiffEq
-using Distributions, BenchmarkTools
-using OrdinaryDiffEq, RecursiveArrayTools
+using Turing
+using StochasticDiffEqHighOrder: SRIW1
+using SciMLBase: SDEProblem, solve
+using Distributions
 using Optimization, OptimizationOptimJL
-using Plots, LinearAlgebra, Statistics, Printf, Random
+using Plots, Statistics, Printf, Random
+
 gr(fmt = :png)
 Random.seed!(42)
 ```
 
-```julia
-function display_ess_per_sec(chain, elapsed)
-    stats = summarystats(chain)
-    ess_bulk = stats[:, :ess_bulk]
-    println("Elapsed time: $(round(elapsed; digits=2)) seconds\n")
-    println("ESS/s (effective samples per second, bulk):")
-    for (i, param) in enumerate(stats[:, :parameters])
-        println("  $param: $(round(ess_bulk[i] / elapsed; digits=1))")
-    end
-    println("\nMinimum ESS/s (bulk): $(round(minimum(ess_bulk) / elapsed; digits=1))")
-end
-```
-
 #### Initializing the problem
-The drift term is the standard Lotka-Volterra ODE. The diffusion term adds
-proportional noise to each species, scaled by σ (the 5th parameter).
+
+The drift is the standard Lotka-Volterra ODE. The diffusion is proportional
+noise on each species, scaled by `σ` (the 5th parameter).
 
 ```julia
 function f(du, u, p, t)
@@ -44,6 +42,7 @@ function f(du, u, p, t)
     du[1] = a * u[1] - b * u[1] * u[2]
     du[2] = -c * u[2] + d * u[1] * u[2]
 end
+
 function g(du, u, p, t)
     du[1] = p[5] * u[1]
     du[2] = p[5] * u[2]
@@ -51,153 +50,126 @@ end
 ```
 
 ```julia
-u0     = [1.0, 1.0]
-tspan  = (0.0, 10.0)
+u0 = [1.0, 1.0]
+tspan = (0.0, 10.0)
 p_true = [1.5, 1.0, 3.0, 1.0, 0.1]
-```
 
-```julia
 prob = SDEProblem(f, g, u0, tspan, p_true)
-sol  = solve(prob, SRIW1(), seed = 14)
+sol = solve(prob, SRIW1(); seed = 14, saveat = 0.05)
 plot(sol, title = "Stochastic Lotka-Volterra (true parameters)",
-     label = ["prey" "predator"])
+    label = ["prey" "predator"])
 ```
 
-#### Generate noisy observations
+#### Observations
+
+The path is observed on a fine grid, so consecutive states are close in time.
 
 ```julia
-t    = collect(range(1, stop = 10, length = 10))
-sig  = 0.49
-data = convert(Array, VectorOfArray([(sol(t[i]) + sig*randn(2)) for i in 1:length(t)]))
+U = reduce(hcat, sol.u)         # 2 × N matrix of states
+dt = diff(sol.t)                # time steps between observations
+x1, x2 = U[1, 1:(end - 1)], U[2, 1:(end - 1)]
+y1, y2 = U[1, 2:end], U[2, 2:end]
+println("Number of transitions: ", length(dt))
 ```
 
-```julia
-scatter(t, data[1, :], lab = "#prey (data)")
-scatter!(t, data[2, :], lab = "#predator (data)")
-plot!(sol)
-```
-
-### Bayesian inference with Euler-Maruyama pseudo-likelihood
-Because the SDE transition density is intractable, we embed the SDE solver
-inside a Turing model and observe data through a Gaussian likelihood. The
-posterior reflects both parameter uncertainty and the intrinsic stochasticity of
-the process.
+### Bayesian inference with the EM pseudo-likelihood
 
 ```julia
-@model function fitlv_sde(data, t, prob)
+@model function fitlv_sde(x1, x2, y1, y2, dt)
     a ~ truncated(Normal(1.5, 0.5), 0.5, 2.5)
     b ~ truncated(Normal(1.2, 0.5), 0.0, 2.0)
     c ~ truncated(Normal(3.0, 0.5), 1.0, 4.0)
     d ~ truncated(Normal(1.0, 0.5), 0.0, 2.0)
     σ ~ truncated(Normal(0.1, 0.05), 0.01, 0.5)
-    σ_obs ~ filldist(InverseGamma(2, 3), 2)
 
-    # Euler-Maruyama pseudo-likelihood between consecutive observations
-    for i in 1:(length(t) - 1)
-        Δt = t[i+1] - t[i]
-        u  = data[:, i]
+    m1 = x1 .+ (a .* x1 .- b .* x1 .* x2) .* dt
+    m2 = x2 .+ (-c .* x2 .+ d .* x1 .* x2) .* dt
+    s1 = σ .* x1 .* sqrt.(dt)
+    s2 = σ .* x2 .* sqrt.(dt)
 
-        drift = [
-            a * u[1] - b * u[1] * u[2],
-            -c * u[2] + d * u[1] * u[2]
-        ]
-        diffusion = [σ * u[1], σ * u[2]]
-
-        μ = u + drift * Δt
-        Σ = Diagonal((diffusion .^ 2) .* Δt) + Diagonal(σ_obs .^ 2)
-
-        data[:, i+1] ~ MvNormal(μ, Σ)
-    end
+    y1 ~ arraydist(Normal.(m1, s1))
+    y2 ~ arraydist(Normal.(m2, s2))
 end
-model = fitlv_sde(data, t, prob)
+
+model = fitlv_sde(x1, x2, y1, y2, dt)
+
+# Warmup run so compilation is not included in the timing
 sample(model, NUTS(0.65), 10; progress = false)
-```
 
-```julia
 elapsed_bayes = @elapsed chain = sample(model, NUTS(0.65), 1000; progress = false)
-display_ess_per_sec(chain, elapsed_bayes)
+println("NUTS sampling time: ", round(elapsed_bayes; digits = 2), " s")
 ```
 
-### MLE optimization baseline
-The same Euler-Maruyama pseudo-likelihood maximized to a point estimate.
-No uncertainty is expressed — the bias from the discretization is locked in.
+### MLE baseline on the same likelihood
+
+The same pseudo-likelihood is maximized with L-BFGS. The noise scale is
+parameterized as `log σ` so the problem is unconstrained. The starting point is
+chosen independently of the true parameters.
 
 ```julia
-function neg_log_pseudo_likelihood(θ, _)
-    a, b, c, d, σ, σ1, σ2 = θ
-    any(x -> x <= 0, θ) && return Inf
-
-    ll = 0.0
-    for i in 1:(length(t) - 1)
-        Δt = t[i+1] - t[i]
-        u  = data[:, i]
-
-        drift = [
-            a * u[1] - b * u[1] * u[2],
-            -c * u[2] + d * u[1] * u[2]
-        ]
-        diffusion = [σ * u[1], σ * u[2]]
-
-        μ = u + drift * Δt
-        Σ = Diagonal((diffusion .^ 2) .* Δt) + Diagonal([σ1, σ2] .^ 2)
-
-        ll += logpdf(MvNormal(μ, Σ), data[:, i+1])
-    end
+function neg_log_em_likelihood(θ, args)
+    a, b, c, d, logσ = θ
+    x1, x2, y1, y2, dt = args
+    σ = exp(logσ)
+    m1 = x1 .+ (a .* x1 .- b .* x1 .* x2) .* dt
+    m2 = x2 .+ (-c .* x2 .+ d .* x1 .* x2) .* dt
+    s1 = σ .* x1 .* sqrt.(dt)
+    s2 = σ .* x2 .* sqrt.(dt)
+    # Gaussian log-likelihood, up to an additive constant
+    ll = sum(@. -0.5 * ((y1 - m1) / s1)^2 - log(s1)) +
+         sum(@. -0.5 * ((y2 - m2) / s2)^2 - log(s2))
     return -ll
 end
-θ0       = [1.5, 1.2, 3.0, 1.0, 0.1, 0.5, 0.5]
-opt_f    = OptimizationFunction(neg_log_pseudo_likelihood, Optimization.AutoForwardDiff())
-opt_prob = OptimizationProblem(opt_f, θ0)
+
+θ0 = [1.0, 0.8, 2.0, 0.5, log(0.2)]
+opt_f = OptimizationFunction(neg_log_em_likelihood, Optimization.AutoForwardDiff())
+opt_prob = OptimizationProblem(opt_f, θ0, (x1, x2, y1, y2, dt))
+
+# Warmup the same solver and AD path before timing
+solve(opt_prob, LBFGS(); maxiters = 2)
+
 elapsed_mle = @elapsed opt_result = solve(opt_prob, LBFGS())
-mle_params  = opt_result.u
-@printf("MLE: a=%.3f  b=%.3f  c=%.3f  d=%.3f\n",
-        mle_params[1], mle_params[2], mle_params[3], mle_params[4])
-@printf("MLE retcode: %s\n", opt_result.retcode)
+mle_params = [opt_result.u[1:4]; exp(opt_result.u[5])]
+println("MLE retcode: ", opt_result.retcode)
+println("MLE objective: ", round(opt_result.objective; digits = 3))
 ```
 
 ### Comparison: posterior vs point estimate
 
 ```julia
-param_names = [:a, :b, :c, :d]
-true_vals   = [1.5, 1.0, 3.0, 1.0]
-bayes_means = [mean(chain[p]) for p in param_names]
-bayes_stds  = [std(chain[p])  for p in param_names]
-mle_vals    = mle_params[1:4]
-@printf("\n%-6s  %-5s  %-22s  %-6s\n", "Param", "True", "Bayes mean ± std", "MLE")
-@printf("%s\n", "-"^48)
-for i in 1:4
-    @printf("%-6s  %-5.2f  %.3f ± %.3f %14s  %.3f\n",
-            string(param_names[i]), true_vals[i], bayes_means[i], bayes_stds[i], "", mle_vals[i])
+param_names = [:a, :b, :c, :d, :σ]
+draws(p) = vec(Array(chain[p]))
+bayes_means = [mean(draws(p)) for p in param_names]
+bayes_stds = [std(draws(p)) for p in param_names]
+
+@printf("%-6s  %-6s  %-18s  %-6s\n", "Param", "True", "Bayes mean ± std", "MLE")
+for i in 1:5
+    @printf("%-6s  %-6.3f  %.3f ± %.3f        %.3f\n",
+        string(param_names[i]), p_true[i], bayes_means[i], bayes_stds[i], mle_params[i])
 end
-@printf("\nBayesian MCMC : %.1f s\nMLE           : %.3f s\n", elapsed_bayes, elapsed_mle)
+@printf("\nNUTS (1000 draws, after warmup): %.2f s\nL-BFGS (after warmup)          : %.4f s\n",
+    elapsed_bayes, elapsed_mle)
 ```
 
 ```julia
-pl = plot(layout = (2, 2), size = (800, 600))
+pl = plot(layout = (3, 2), size = (800, 800))
 for (i, param) in enumerate(param_names)
-    histogram!(pl[i], vec(Array(chain[param])), normalize = true,
-               label = "Posterior", alpha = 0.6, title = string(param))
-    vline!(pl[i], [true_vals[i]], label = "True",  lw = 2, color = :green)
-    vline!(pl[i], [mle_vals[i]], label = "MLE",   lw = 2, color = :red, linestyle = :dash)
+    histogram!(pl[i], draws(param), normalize = true,
+        label = "Posterior", alpha = 0.6, title = string(param))
+    vline!(pl[i], [p_true[i]], label = "True", lw = 2, color = :green)
+    vline!(pl[i], [mle_params[i]], label = "MLE", lw = 2, color = :red, linestyle = :dash)
 end
-plot!(pl, legend = :topright)
+pl
 ```
 
 ## Conclusion
 
-For SDE parameter estimation, the Bayesian pseudo-likelihood approach
-provides full posterior distributions over parameters, naturally quantifying
-uncertainty from both measurement noise and the intrinsic stochasticity of
-the process.
-
-The MLE baseline recovers similar point estimates but cannot express this
-uncertainty. The Euler-Maruyama pseudo-likelihood introduces a discretization
-bias that is present in both methods — the Bayesian posterior does not correct
-this bias, but it does propagate the discretization error into the reported
-uncertainty.
-
-A systematic investigation of this bias across observation intervals and
-higher-order pseudo-likelihoods (Milstein, Itô–Taylor) is left for future work.
+The table above reports, for a single simulated dataset, the posterior mean and
+standard deviation from NUTS and the L-BFGS point estimate, both under the same
+Euler-Maruyama pseudo-likelihood on a densely observed, noise-free path. The
+timings are wall-clock times after a warmup run. This page does not vary the
+noise level, observation interval, or dataset, so it makes no claim about
+calibration or about how the two methods compare in general.
 
 ```julia, echo = false
 using SciMLBenchmarks
