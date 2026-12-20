@@ -161,7 +161,9 @@ default(legendfontsize = 7, framestyle = :box, gridalpha = 0.3, gridlinewidth = 
 ```julia
 using IncompleteLU, LinearAlgebra
 
-jaccache = sparsejacprob.f.jac(oprob.u0, oprob.p, 0.0)
+# Reuse the in-place Jacobian for setup and preconditioner updates.
+jaccache = similar(sparsejacprob.f.jac_prototype)
+sparsejacprob.f.jac(jaccache, oprob.u0, oprob.p, 0.0)
 W = I - 1.0*jaccache
 prectmp = ilu(W, τ = 50.0)
 preccache = Ref(prectmp)
