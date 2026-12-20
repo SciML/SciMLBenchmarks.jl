@@ -1,6 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/read-benchmark-config.sh"
+
 TARGET="${1}"
 
 # Determine the benchmark directory
@@ -33,4 +36,10 @@ julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.build()'
 
 # Run benchmark
 echo "+++ Run benchmark for ${TARGET}"
-julia --threads=auto --project=. benchmark.jl "${TARGET}"
+julia_flags=(--threads=auto --project=.)
+pkgimages=$(read_toml_key "${BENCH_DIR}/benchmark_config.toml" pkgimages)
+pkgimages=${pkgimages%%#*}
+if [[ "${pkgimages//[[:space:]]/}" == false ]]; then
+    julia_flags+=(--pkgimages=no)
+fi
+julia "${julia_flags[@]}" benchmark.jl "${TARGET}"
