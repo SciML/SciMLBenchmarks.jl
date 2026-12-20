@@ -154,10 +154,15 @@ for z in 1:nmatrices
                     println("$(currMTX): $(algnames[j]) solve rejected (retcode $(sol.retcode), relative residual $relres vs dense $refres) — excluded.")
                     continue
                 end
-                times[z, j] = @belapsed solve(prob, $(algs[j])).u setup=(prob = LinearProblem(copy($A),
-                    copy($b);
-                    u0 = copy($u0),
-                    alias = LinearAliasSpecifier(alias_A = true, alias_b = true)))
+                # Each timed solve receives fresh inputs from setup because it may alias them.
+                times[z, j] = @belapsed solve(prob, $(algs[j])).u setup = (
+                    prob = LinearProblem(
+                        copy($A),
+                        copy($b);
+                        u0 = copy($u0),
+                        alias = LinearAliasSpecifier(alias_A = true, alias_b = true)
+                    )
+                ) evals = 1
             catch e
                 println("$(currMTX): $(algnames[j]) threw $(typeof(e)) — excluded.")
                 continue
