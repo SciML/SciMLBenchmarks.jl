@@ -374,6 +374,11 @@ refsol = solve(oprob, Rodas5P(), abstol = 1e-14, reltol = 1e-14)
 abstols = 1.0 ./ 10.0 .^ (7:13)
 reltols = 1.0 ./ 10.0 .^ (4:10)
 
+# WorkPrecisionSet only forwards keywords listed in SciMLBase.allowedkeywords.
+# On Julia 1.12, solve erases callbacks unless erase_callbacks=false reaches it,
+# and LSODA rejects that erased callback.
+@eval SciMLBase const allowedkeywords = (allowedkeywords..., :erase_callbacks)
+
 setups = [
     Dict(:alg=>FBDF()),
     Dict(:alg=>QNDF()),
@@ -385,7 +390,7 @@ setups = [
     Dict(:alg=>Rodas5P()),
     #Dict(:alg=>rodas()),
     #Dict(:alg=>radau()),
-    Dict(:alg=>lsoda()),
+    Dict(:alg=>lsoda(), :erase_callbacks=>false),
     #Dict(:alg=>ImplicitEulerExtrapolation(min_order = 5, init_order = 3,threading = OrdinaryDiffEqCore.PolyesterThreads())),
     Dict(:alg=>ImplicitEulerExtrapolation(min_order = 5, init_order = 3, threading = false)),
     #Dict(:alg=>ImplicitEulerBarycentricExtrapolation(min_order = 5, threading = OrdinaryDiffEqCore.PolyesterThreads())),
@@ -491,7 +496,7 @@ setups = [
     #Dict(:alg=>RadauIIA9()),
     #Dict(:alg=>rodas()),
     #Dict(:alg=>radau()),
-    Dict(:alg=>lsoda())
+    Dict(:alg=>lsoda(), :erase_callbacks=>false)
     #Dict(:alg=>ImplicitEulerExtrapolation(min_order = 5, init_order = 3,threading = OrdinaryDiffEqCore.PolyesterThreads())),
     #Dict(:alg=>ImplicitEulerExtrapolation(min_order = 5, init_order = 3,threading = false)),
     #Dict(:alg=>ImplicitEulerBarycentricExtrapolation(min_order = 5, threading = OrdinaryDiffEqCore.PolyesterThreads())),
