@@ -58,6 +58,7 @@ report = autobenchmark(
     static_prob = probstatic,
     reference = test_sol,
     env = @__MODULE__,
+    best_ranking = :pareto,
     problem_name = "LotkaVolterra",
     verbose = SciMLLogging.None(),
 )
@@ -66,23 +67,21 @@ report = autobenchmark(
 ## Endpoint Work-Precision
 
 ```julia
-for (spec, subset) in plot_views(report; lanes = (:endpoint,))
-    display(plot(subset; title = spec.title))
+for view in plot_views(report; lanes = (:endpoint,))
+    display(plot(view))
 end
 ```
 
 ## Dense Interpolation Work-Precision
 
-Continuous $L^2$ error tests each solver interpolant across the period. `IRKGL16`
-is automatically excluded from the dense lane because the pinned `IRKGaussLegendre`
-release returns `dense = false` (dense output is being added upstream in
-[IRKGaussLegendre.jl#150](https://github.com/SciML/IRKGaussLegendre.jl/pull/150)),
-while `ODEInterfaceDiffEq`'s `dopri5` and `dop853` return linear fallback
-interpolations.
+Continuous $L^2$ error tests each solver interpolant across the period.
+`IRKGL16` and `IRKGL16 (SIMD)` are included via `IRKGaussLegendre` v2.4's
+collocation dense output, while `ODEInterfaceDiffEq`'s `dopri5` and `dop853`
+return linear fallback interpolations.
 
 ```julia
-for (spec, subset) in plot_views(report; lanes = (:dense_output,))
-    display(plot(subset; title = spec.title))
+for view in plot_views(report; lanes = (:dense_output,))
+    display(plot(view))
 end
 ```
 
@@ -96,8 +95,7 @@ Base.Text(report_summary_markdown(report; error_floor = 1e-14))
 
 The OrdinaryDiffEq.jl explicit Runge-Kutta methods (especially with `StaticArrays`
 for small systems) outperform `dopri5`, `dop853`, and `IRKGL16` on endpoint
-work-precision across tolerances, and lead on dense interpolation accuracy where
-`IRKGL16` is excluded for lacking dense output.
+work-precision across tolerances, and lead on dense interpolation accuracy.
 
 ```julia, echo = false
 using SciMLBenchmarks
