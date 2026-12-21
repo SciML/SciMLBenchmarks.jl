@@ -85,75 +85,48 @@ plot(sol, xscale = :log10, yscale = :log10, tspan = (1e-5, 1e10),
     labels = ["A" "B" "C" "D"], yticks = ylabels)
 ```
 
-## Benchmarks
+The benchmark suite is generated automatically via `DiffEqDevTools.autobenchmark`
+with `StiffODE`, discovering loaded solvers from `SciMLBase.alg_spec` metadata.
 
 ```julia
-setups = [Dict(:alg=>Rosenbrock23()),
-    Dict(:alg=>Rosenbrock23(), :prob_choice => 2),
-    Dict(:alg=>lsoda()),
-    Dict(:alg=>Rodas5P()),
-    Dict(:alg=>Rodas5P(), :prob_choice => 2),
-    Dict(:alg=>FBDF()),
-    Dict(:alg=>QNDF()),
-    Dict(:alg=>NordsieckBDF()),
-    Dict(:alg=>TRBDF2()),
-    Dict(:alg=>CVODE_BDF()),
-    #Dict(:alg=>rodas()),
-    #Dict(:alg=>radau()),
-    Dict(:alg=>RadauIIA5()),
-    Dict(:alg=>ROS34PW1a())]
-wp = WorkPrecisionSet(
-    probs, abstols, reltols, setups; error_estimate = :l2, verbose = SciMLLogging.None(), dense = false,
-    save_everystep = false, appxsol = test_sol, maxiters = Int(1e5), numruns = 10)
-plot(wp)
+profile = StiffODE(
+    coverage = :comprehensive,
+    outputs = (:endpoint,),
+    external = :available,
+    include_static = true,
+    reference_ids = (:rodas5p, :fbdf),
+    abstols = abstols,
+    reltols = reltols,
+    maxiters = Int(1e5),
+    numruns = 10,
+    timeout = 120.0,
+)
+report = autobenchmark(
+    prob, profile;
+    static_prob = probstatic,
+    reference = test_sol,
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "E5",
+    verbose = SciMLLogging.None(),
+)
 ```
 
-```julia
-setups = [Dict(:alg=>FBDF()),
-    Dict(:alg=>QNDF()),
-    Dict(:alg=>NordsieckBDF()),
-    Dict(:alg=>CVODE_BDF()),
-    Dict(:alg=>lsoda()),
-    Dict(:alg=>ddebdf()),
-    Dict(:alg=>Rodas5P()),
-    Dict(:alg=>Rodas5P(), :prob_choice => 2),
-    Dict(:alg=>rodas()),
-    Dict(:alg=>radau()),
-    Dict(:alg=>RadauIIA5())
-]
-wp = WorkPrecisionSet(probs, abstols, reltols, setups; verbose = SciMLLogging.None(), dense = false,
-    save_everystep = false, appxsol = test_sol, maxiters = Int(1e5), numruns = 10)
-plot(wp)
-```
+## Endpoint Work-Precision
 
 ```julia
-setups = [Dict(:alg=>Kvaerno4()),
-    Dict(:alg=>Kvaerno5()),
-    Dict(:alg=>CVODE_BDF()),
-    Dict(:alg=>KenCarp4()),
-    Dict(:alg=>KenCarp47()),
-    Dict(:alg=>KenCarp47(), :prob_choice => 2),
-    Dict(:alg=>KenCarp5()),
-    Dict(:alg=>lsoda()),
-    Dict(:alg=>Rodas5P()),
-    Dict(:alg=>Rodas5P(), :prob_choice => 2),
-    Dict(:alg=>ImplicitEulerExtrapolation(
-        min_order = 4, init_order = 11, threading = OrdinaryDiffEqCore.PolyesterThreads())),
-    Dict(:alg=>ImplicitEulerExtrapolation(min_order = 4, init_order = 11, threading = false)),
-    Dict(:alg=>ImplicitEulerBarycentricExtrapolation(
-        min_order = 4, init_order = 11, threading = OrdinaryDiffEqCore.PolyesterThreads())),
-    Dict(:alg=>ImplicitEulerBarycentricExtrapolation(min_order = 4, init_order = 11, threading = false)),
-    Dict(:alg=>ImplicitHairerWannerExtrapolation(
-        min_order = 3, init_order = 11, threading = OrdinaryDiffEqCore.PolyesterThreads())),
-    Dict(:alg=>ImplicitHairerWannerExtrapolation(min_order = 3, init_order = 11, threading = false))
-]
-wp = WorkPrecisionSet(probs, abstols, reltols, setups; verbose = SciMLLogging.None(), dense = false,
-    save_everystep = false, appxsol = test_sol, maxiters = Int(1e5), numruns = 10)
-plot(wp)
+for view in plot_views(report; lanes = (:endpoint,))
+    display(plot(view))
+end
+```
+
+## Summary
+
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report; error_floor = 1e-13))
 ```
 
 ```julia, echo = false
 using SciMLBenchmarks
 SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder], WEAVE_ARGS[:file])
 ```
-

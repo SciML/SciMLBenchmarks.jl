@@ -109,157 +109,61 @@ p8 = plot(sol, idxs=[8], title="y(8)", legend=false)
 plot(p5, p6, p7, p8, layout=(2,2), size=(800,600))
 ```
 
-## Omissions
+Note: `ROCK2` is excluded because it is unstable on this problem.
 
-The following were omitted from the tests due to convergence failures.
-
-```julia
-#sol = solve(prob,ROCK2()); # Unstable
-#sol = solve(prob,ROCK4()); # Unstable
-#sol = solve(prob,EXPRB53s3(),dt=2.0^(-20));
-#sol = solve(prob,EPIRK4s3B(),dt=2.0^(-20));
-```
-
-## High Tolerances
+The benchmark suite is generated automatically via `DiffEqDevTools.autobenchmark`
+with `StiffODE`, discovering loaded solvers from `SciMLBase.alg_spec` metadata.
 
 ```julia
-abstols = 1.0 ./ 10.0 .^ (5:8)
-reltols = 1.0 ./ 10.0 .^ (1:4);
-setups = [Dict(:alg=>Rosenbrock23()),
-          Dict(:alg=>FBDF()),
-          Dict(:alg=>QNDF()),
-          Dict(:alg=>NordsieckBDF()),
-          Dict(:alg=>TRBDF2()),
-          Dict(:alg=>CVODE_BDF()),
-          Dict(:alg=>radau()),
-          Dict(:alg=>lsoda()),
-          Dict(:alg=>RadauIIA5()),
-          Dict(:alg=>ROS34PW1a()),
-          ]
-wp = WorkPrecisionSet(prob,abstols,reltols,setups;verbose=SciMLLogging.None(),
-                      save_everystep=false,appxsol=test_sol,maxiters=Int(1e6),numruns=10)
-plot(wp)
+profile = StiffODE(
+    coverage = :comprehensive,
+    outputs = (:endpoint, :dense),
+    external = :available,
+    include_static = false,
+    reference_ids = (:rodas5p, :fbdf),
+    abstols = abstols,
+    reltols = reltols,
+    maxiters = Int(1e6),
+    numruns = 10,
+    timeout = 60.0,
+    exclude = [:rock2],
+)
+report = autobenchmark(
+    prob, profile;
+    reference = test_sol,
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "RingModulator",
+    verbose = SciMLLogging.None(),
+)
 ```
+
+## Endpoint Work-Precision
 
 ```julia
-setups = [Dict(:alg=>Rosenbrock23()),
-          Dict(:alg=>Kvaerno3()),
-          Dict(:alg=>KenCarp4()),
-          Dict(:alg=>TRBDF2()),
-          Dict(:alg=>KenCarp3()),
-          Dict(:alg=>lsoda()),
-          Dict(:alg=>radau())]
-names = ["Rosenbrock23" "Kvaerno3" "KenCarp4" "TRBDF2" "KenCarp3" "lsoda" "radau"]
-wp = WorkPrecisionSet(prob,abstols,reltols,setups;names=names, verbose=SciMLLogging.None(),
-                      save_everystep=false,appxsol=test_sol,maxiters=Int(1e6),numruns=10)
-plot(wp)
+for view in plot_views(report; lanes = (:endpoint,))
+    display(plot(view))
+end
 ```
+
+## Dense Interpolation Work-Precision
+
+Continuous $L^2$ error tests each solver interpolant over the integration
+interval.
 
 ```julia
-setups = [Dict(:alg=>Rosenbrock23()),
-          Dict(:alg=>TRBDF2()),
-          Dict(:alg=>ImplicitEulerExtrapolation()),
-          Dict(:alg=>ImplicitEulerBarycentricExtrapolation()),
-          Dict(:alg=>ImplicitHairerWannerExtrapolation()),
-          Dict(:alg=>FBDF()),
-          Dict(:alg=>QNDF()),
-          Dict(:alg=>NordsieckBDF()),
-]
-wp = WorkPrecisionSet(prob,abstols,reltols,setups; verbose=SciMLLogging.None(),
-                      save_everystep=false,appxsol=test_sol,maxiters=Int(1e6),numruns=10)
-plot(wp)
+for view in plot_views(report; lanes = (:dense_output,))
+    display(plot(view))
+end
 ```
 
-### Low Tolerances
+## Summary
 
-This is the speed at lower tolerances, measuring what's good when accuracy is needed.
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (7:12)
-reltols = 1.0 ./ 10.0 .^ (4:9)
-
-setups = [Dict(:alg=>FBDF()),
-          Dict(:alg=>QNDF()),
-          Dict(:alg=>NordsieckBDF()),
-          Dict(:alg=>CVODE_BDF()),
-          Dict(:alg=>ddebdf()),
-          Dict(:alg=>Rodas4()),
-          Dict(:alg=>Rodas5P()),
-          Dict(:alg=>rodas()),
-          Dict(:alg=>lsoda()),
-          Dict(:alg=>radau()),
-          Dict(:alg=>RadauIIA5()),
-]
-wp = WorkPrecisionSet(prob,abstols,reltols,setups;verbose=SciMLLogging.None(),
-                      save_everystep=false,appxsol=test_sol,maxiters=Int(1e6),numruns=10)
-plot(wp)
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report; error_floor = 1e-13))
 ```
-
-```julia
-setups = [Dict(:alg=>Kvaerno4()),
-          Dict(:alg=>Kvaerno5()),
-          Dict(:alg=>CVODE_BDF()),
-          Dict(:alg=>KenCarp4()),
-          Dict(:alg=>KenCarp47()),
-          Dict(:alg=>KenCarp5()),
-          Dict(:alg=>Rodas4()),
-          Dict(:alg=>Rodas5P()),
-          Dict(:alg=>lsoda()),
-          Dict(:alg=>radau()),
-          Dict(:alg=>ImplicitEulerExtrapolation()),
-          Dict(:alg=>ImplicitEulerBarycentricExtrapolation()),
-          Dict(:alg=>ImplicitHairerWannerExtrapolation()),
-          ]
-wp = WorkPrecisionSet(prob,abstols,reltols,setups; verbose=SciMLLogging.None(),
-                      save_everystep=false,appxsol=test_sol,maxiters=Int(1e6),numruns=10)
-plot(wp)
-```
-
-### Multithreading Benchmarks with Parallel Extrapolation Methods
-
-```julia
-#Setting BLAS to one thread to measure gains
-LinearAlgebra.BLAS.set_num_threads(1)
-
-abstols = 1.0 ./ 10.0 .^ (10:12)
-reltols = 1.0 ./ 10.0 .^ (7:9)
-
-setups = [
-          Dict(:alg=>CVODE_BDF()),
-          Dict(:alg=>KenCarp4()),
-          Dict(:alg=>Rodas4()),
-          Dict(:alg=>Rodas5P()),
-          Dict(:alg=>QNDF()),
-          Dict(:alg=>NordsieckBDF()),
-          Dict(:alg=>lsoda()),
-          Dict(:alg=>radau()),
-          Dict(:alg=>seulex()),
-          Dict(:alg=>ImplicitEulerExtrapolation(threading = OrdinaryDiffEqCore.PolyesterThreads())),
-          Dict(:alg=>ImplicitEulerExtrapolation(threading = false)),
-          Dict(:alg=>ImplicitEulerBarycentricExtrapolation(min_order = 4, threading = OrdinaryDiffEqCore.PolyesterThreads())),
-          Dict(:alg=>ImplicitEulerBarycentricExtrapolation(min_order = 4, threading = false)),
-          Dict(:alg=>ImplicitHairerWannerExtrapolation(threading = OrdinaryDiffEqCore.PolyesterThreads())),
-          Dict(:alg=>ImplicitHairerWannerExtrapolation(threading = false)),
-          ]
-
-solnames = ["CVODE_BDF","KenCarp4","Rodas4","Rodas5P","QNDF","NordsieckBDF","lsoda","radau","seulex","ImplEulerExtpl (threaded)", "ImplEulerExtpl (non-threaded)",
-           "ImplEulerBaryExtpl (threaded)","ImplEulerBaryExtpl (non-threaded)","ImplHWExtpl (threaded)","ImplHWExtpl (non-threaded)"]
-
-wp = WorkPrecisionSet(prob,abstols,reltols,setups; verbose=SciMLLogging.None(),
-                    names = solnames,save_everystep=false,appxsol=test_sol,maxiters=Int(1e6),numruns=10)
-
-plot(wp, title = "Implicit Methods: Ring Modulator",legend=:outertopleft,size = (1000,500),
-     xticks = 10.0 .^ (-15:1:1),
-     yticks = 10.0 .^ (-6:0.3:5),
-     bottom_margin= 5Plots.mm)
-```
-
-### Conclusion
-
-The Ring Modulator is a challenging 15-dimensional stiff ODE arising from electrical circuit analysis. At high tolerances, most methods stall at a final error of about $10^{-2}$ regardless of the tolerance, `RadauIIA5` is the only method that reaches clearly smaller errors, and `Rosenbrock23` is the slowest. This floor is a property of the problem, not of the reference solution: the small diode capacitance `cs` produces a fast oscillation with a period of about $2 \cdot 10^{-7}$ s on top of the slow solution, and its amplitude at $t = 10^{-3}$ is about $2 \cdot 10^{-2}$ in this error measure. Methods that take steps much longer than that period damp the oscillation out and end near the slow part of the solution, so their final error is of the order of the oscillation amplitude; only methods that resolve the oscillation get below it. At lower tolerances, `Rodas5P` and `radau` perform well and reach the smallest errors. The problem features rapid oscillations from 1kHz and 10kHz forcing, making it a good test for stiff solvers.
 
 ```julia, echo = false
 using SciMLBenchmarks
-SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder],WEAVE_ARGS[:file])
+SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder], WEAVE_ARGS[:file])
 ```
-
