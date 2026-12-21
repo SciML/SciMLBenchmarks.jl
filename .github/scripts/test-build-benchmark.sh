@@ -58,6 +58,7 @@ printf '%s\n' "$*" >> "${FAKE_JULIA_LOG}"
 JULIA
 chmod +x "${FIXTURE}/bin/julia"
 
+printf 'pkgimages = false  # Use JIT compilation for this benchmark.\n' > "${FIXTURE}/benchmarks/Example/benchmark_config.toml"
 for target in benchmarks/Example benchmarks/Example/page.jmd; do
     : > "${FIXTURE}/julia.log"
     : > "${FIXTURE}/setup.log"
@@ -69,11 +70,11 @@ for target in benchmarks/Example benchmarks/Example/page.jmd; do
     test "$(wc -l < "${FIXTURE}/setup.log")" -eq 1
     test "$(wc -l < "${FIXTURE}/julia.log")" -eq 2
     grep -Fxq -- '--project=. -e using Pkg; Pkg.instantiate(); Pkg.build()' "${FIXTURE}/julia.log"
-    grep -Fxq -- "--threads=auto --project=. benchmark.jl ${target}" "${FIXTURE}/julia.log"
+    grep -Fxq -- "--threads=auto --project=. --pkgimages=no benchmark.jl ${target}" "${FIXTURE}/julia.log"
     cmp "${FIXTURE}/expected-project" "${FIXTURE}/benchmarks/Example/Project.toml"
     cmp "${FIXTURE}/expected-manifest" "${FIXTURE}/benchmarks/Example/Manifest.toml"
 done
 
-echo 'Folder and file builds both run shared setup, propagate its environment, and preserve Project/Manifest.'
+echo 'Folder and file builds honor the package image setting and preserve shared setup behavior.'
 
 bash "${SCRIPT_DIR}/test-globaloptimization-setup.sh"
