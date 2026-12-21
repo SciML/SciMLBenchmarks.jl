@@ -81,11 +81,8 @@ Baselines are chained: 90% of the budget to the global method, 10% to a Nelder-M
 optimizer: Metaheuristics' `DE` and `ECA` keep their population between solves, so a reused
 instance carries a 3-dimensional population into the 5- and 10-dimensional problems.
 
-The baselines use library defaults. `HybridPSO` runs its swarm and then up to
-`LOCAL_MAXITERS` L-BFGS iterations from the personal bests. Its swarm uses competitive learning (`competitive = true`:
-particles meet in random pairs and the loser learns from the winner and the swarm mean), and
-every particle also refines its personal best with a differential step from other personal
-bests (`refine = true`). All GPU swarms use `NUM_PARTICLES`.
+The baselines use library defaults. `HybridPSO` runs its swarm, then up to `LOCAL_MAXITERS`
+L-BFGS iterations from the personal bests. All GPU swarms use `NUM_PARTICLES`.
 
 ```julia
 chain(t; isboxed = false) =
@@ -365,27 +362,24 @@ set_theme!(
     Axis = (topspinevisible = false, rightspinevisible = false, xgridvisible = false, ygridcolor = (:black, 0.08)),
     Legend = (framevisible = false,),
 )
-# Colour follows the optimizer in every plot: HybridPSO_LBFGS black, the next three by problems
-# solved within TIME_BUDGET in colour, the rest grey.
+# Every optimizer keeps one colour and line style in every plot; HybridPSO_LBFGS is thick and black.
 const HIGHLIGHT = "HybridPSO_LBFGS"
-const RANKED = sort(LABELS; by = l -> count(isfinite, tts[l]), rev = true)
-const RUNNERS_UP = first(filter(!=(HIGHLIGHT), RANKED), 3)
-const GREY = (:gray, 0.5)
-const COLORS = Dict([HIGHLIGHT; RUNNERS_UP] .=> ["black", "#257de0", "#f47230", "#00b894"])
-color(l) = get(COLORS, l, GREY)
+const PALETTE = Makie.to_colormap(:tab20)[[1:2:20; 2:2:20]]
+const LINESTYLES = [:solid, :dash, :dashdot]
+const STYLE = Dict(l => (PALETTE[mod1(i, end)], LINESTYLES[mod1(i, end)]) for (i, l) in enumerate(sort(LABELS)))
+STYLE[HIGHLIGHT] = (Makie.to_color(:black), :solid)
+color(l) = first(STYLE[l])
 
-# xs, ys: Dict label => vector. overlay!(ax) may draw more and return [plot => legend label].
-function plot_curves(overlay!, xs, ys; xlabel, ylabel, xlims = (nothing, nothing), ylims = (0, 1))
-    fig = Figure(size = (1000, 480))
+# xs, ys: Dict label => vector. Every optimizer is in the legend, ordered by its final value.
+function plot_curves(xs, ys; xlabel, ylabel, xlims = (nothing, nothing), ylims = (0, 1), best_is_high = true)
+    order = sort(collect(keys(ys)); by = l -> ys[l][end], rev = best_is_high)
+    fig = Figure(size = (1100, 520))
     ax = Axis(fig[1, 1]; xscale = log10, xlabel, ylabel, limits = (xlims..., ylims...))
-    others = [lines!(ax, xs[l], ys[l]; color = GREY, linewidth = 1) for l in keys(ys) if !haskey(COLORS, l)]
-    shown = filter(in(keys(ys)), [HIGHLIGHT; RUNNERS_UP])
-    handles = Dict(l => lines!(ax, xs[l], ys[l]; color = color(l), linewidth = l == HIGHLIGHT ? 3.5 : 2) for l in reverse(shown))
-    entries = [[handles[l] => l for l in shown]; overlay!(ax); [first(others) => "$(length(others)) other optimizers"]]
-    Legend(fig[1, 2], first.(entries), last.(entries))
+    h = Dict(l => lines!(ax, xs[l], ys[l]; color = STYLE[l][1], linestyle = STYLE[l][2],
+        linewidth = l == HIGHLIGHT ? 4 : 2) for l in reverse(order))       # best drawn last, on top
+    Legend(fig[1, 2], [h[l] for l in order], order; framevisible = false)
     return fig
 end
-plot_curves(xs, ys; kw...) = plot_curves(_ -> [], xs, ys; kw...)
 ```
 
 ### Success rate vs. iterations
@@ -424,9 +418,7 @@ For a time T (x), the fraction of (function, trial) runs that had already reache
 target by T seconds (y). Every optimizer ran, with restarts, for the full `TIME_BUDGET` on
 every problem it did not solve, so the axis ends at the budget and the right edge is a
 like-for-like comparison. This is where the GPU gets credit for cheap evaluations.
-`HybridPSO_LBFGS` is the thick black line; the dashed black line counts only problems its swarm
-phase solved, so the gap between the two is what L-BFGS added. The dotted line is the median
-time at which a trial's first L-BFGS phase starts.
+`HybridPSO_LBFGS` is the thick black line.
 
 ```julia
 finite = filter(isfinite, reduce(vcat, values(tts); init = Float64[]))
@@ -434,17 +426,11 @@ tmin = isempty(finite) ? 1.0e-3 : max(minimum(finite), 1.0e-6) / 2  # log axis n
 thresholds = 10 .^ range(log10(tmin), log10(TIME_BUDGET), length = 50)
 cdf(times) = [count(<=(T), times) / length(times) for T in thresholds]
 
-n_trials = length(get(tts, HIGHLIGHT, [0]))
 plot_curves(
     Dict(l => thresholds for l in LABELS),
     Dict(l => cdf(tts[l]) for l in LABELS);
     xlabel = "Wall time (s)", ylabel = "Success rate"
-) do ax
-    isempty(first_lbfgs) && return []
-    swarm = lines!(ax, thresholds, [count(<=(T), HYBRID_HIT_TIMES[:swarm]) / n_trials for T in thresholds]; color = :black, linestyle = :dash, linewidth = 2)
-    start = vlines!(ax, median(first_lbfgs); color = :black, linestyle = :dot, linewidth = 1)
-    return [swarm => "$HIGHLIGHT, swarm phase only", start => "First L-BFGS phase starts (median)"]
-end
+)
 ```
 
 ### Success rate per function
@@ -480,7 +466,7 @@ plot_curves(
     Dict(l => Float64.(RUN_LENGTH) for l in LABELS),
     Dict(l => results[l].distance_to_minimizer for l in LABELS);
     xlabel = "Iterations", ylabel = "Mean distance to minimizer",
-    xlims = (1, maximum(RUN_LENGTH)), ylims = (0, 5)
+    xlims = (1, maximum(RUN_LENGTH)), ylims = (0, 5), best_is_high = false
 )
 ```
 
