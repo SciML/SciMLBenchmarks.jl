@@ -5,7 +5,7 @@ author: Jayant Pranjal
 
 ```julia
 using OrdinaryDiffEq, DiffEqDevTools, ModelingToolkit, ODEInterfaceDiffEq,
-      Plots, Sundials, DASSL, DASKR
+      Plots, Sundials, DASSL, DASKR, SciMLLogging
 using OrdinaryDiffEqBDF, OrdinaryDiffEqFIRK, OrdinaryDiffEqRosenbrock
 using LinearAlgebra
 using ModelingToolkit: t_nounits as t, D_nounits as D
@@ -207,7 +207,7 @@ tspan = (0.0, 80.0)
 
 # Mass matrix problem (original approach)
 mmf = ODEFunction(nand_rhs!, mass_matrix=dirMassMatrix)
-mmprob = ODEProblem(mmf, y0, tspan)
+mmprob = ODEProblem(mmf, y0, tspan; tstops = 0.0:5.0:80.0)
 
 # DAEProblem version using direct DAE formulation
 function nand_dae!(out, du, u, p, t)
@@ -248,7 +248,7 @@ end
 # Create DAE problem with automatic initialization
 # Let IDA determine consistent initial derivatives automatically
 du0_dae = zeros(14)
-daeprob = DAEProblem(nand_dae!, du0_dae, y0, tspan)
+daeprob = DAEProblem(nand_dae!, du0_dae, y0, tspan; tstops = 0.0:5.0:80.0)
 
 # Generate reference solutions
 ref_sol = solve(mmprob, Rodas5P(), abstol=1e-12, reltol=1e-12, tstops=0.0:5.0:80.0)
@@ -276,32 +276,12 @@ Some solvers are omitted due to performance or stability issues at certain toler
 
 ## Work-Precision Benchmarks
 
-### High Tolerances
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (5:8)
-reltols = 1.0 ./ 10.0 .^ (1:4)
-
-setups = [
-    Dict(:prob_choice => 1, :alg=>Rodas4()),
-    Dict(:prob_choice => 1, :alg=>FBDF()),
-    Dict(:prob_choice => 1, :alg=>QNDF()),
-    Dict(:prob_choice => 1, :alg=>NordsieckBDF()),
-    Dict(:prob_choice => 1, :alg=>radau()),
-    Dict(:prob_choice => 1, :alg=>RadauIIA5()),
-    Dict(:prob_choice => 2, :alg=>IDA()),
-    Dict(:prob_choice => 2, :alg=>DASKR.daskr())
-]
-
-wp = WorkPrecisionSet(probs, abstols, reltols, setups;
-                      save_everystep=false, appxsol=refs, 
-                      maxiters=Int(1e5), numruns=10,
-                      tstops=0.0:5.0:80.0)
-plot(wp, title="NAND Gate DAE - Work-Precision (High Tolerances)")
-```
+The benchmark suite is generated automatically via `DiffEqDevTools.autobenchmark`
+with the `DAE` profile, pairing `mmprob` and `daeprob` with
+`tstops = 0.0:5.0:80.0` passed on both problems.
 
 DASKR prints `DASKR-- AT CURRENT T (=R1) 500 STEPS … TAKEN ON THIS CALL
-BEFORE REACHING TOUT` during this sweep and the other sweeps below.
+BEFORE REACHING TOUT` during this sweep.
 DDASKR returns to its Julia wrapper every 500 internal steps
 (`IDID = -1`); the DASKR.jl version used here ends the solve at that point
 instead of continuing, so every DASKR solve that needs more than 500 steps
@@ -313,104 +293,53 @@ every step.
 draft fix.
 
 ```julia
-abstols = 1.0 ./ 10.0 .^ (6:8)
-reltols = 1.0 ./ 10.0 .^ (2:4)
+abstols = 1.0 ./ 10.0 .^ (5:12)
+reltols = 1.0 ./ 10.0 .^ (1:8)
 
-setups = [
-    Dict(:prob_choice => 1, :alg=>Rosenbrock23()),
-    Dict(:prob_choice => 1, :alg=>Rodas4()),
-    Dict(:prob_choice => 1, :alg=>Rodas5P()),
-    Dict(:prob_choice => 1, :alg=>FBDF()),
-    Dict(:prob_choice => 1, :alg=>NordsieckBDF()),
-    Dict(:prob_choice => 2, :alg=>IDA()),
-    Dict(:prob_choice => 2, :alg=>DASKR.daskr())
-]
-
-wp = WorkPrecisionSet(probs, abstols, reltols, setups;
-                      save_everystep=false, appxsol=refs, 
-                      maxiters=Int(1e5), numruns=10,
-                      tstops=0.0:5.0:80.0)
-plot(wp, title="NAND Gate DAE - Work-Precision (Medium Tolerances)")
+profile = DAE(
+    coverage = :comprehensive,
+    outputs = (:endpoint, :dense),
+    external = :available,
+    abstols = abstols,
+    reltols = reltols,
+    numruns = 10,
+    maxiters = Int(1e5),
+    timeout = 60.0,
+)
+report = autobenchmark(
+    mmprob, profile;
+    dae_prob = daeprob,
+    reference = [ref_sol, dae_ref_sol],
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "NANDGate",
+    verbose = SciMLLogging.None(),
+)
 ```
 
-### Timeseries Errors
+### Endpoint Work-Precision
 
 ```julia
-abstols = 1.0 ./ 10.0 .^ (5:8)
-reltols = 1.0 ./ 10.0 .^ (1:4)
-
-setups = [
-    Dict(:prob_choice => 1, :alg=>Rosenbrock23()),
-    Dict(:prob_choice => 1, :alg=>Rodas4()),
-    Dict(:prob_choice => 1, :alg=>FBDF()),
-    Dict(:prob_choice => 1, :alg=>QNDF()),
-    Dict(:prob_choice => 1, :alg=>NordsieckBDF()),
-    Dict(:prob_choice => 1, :alg=>radau()),
-    Dict(:prob_choice => 1, :alg=>RadauIIA5()),
-    Dict(:prob_choice => 2, :alg=>IDA())
-]
-
-wp = WorkPrecisionSet(probs, abstols, reltols, setups; error_estimate=:l2,
-                      save_everystep=false, appxsol=refs, 
-                      maxiters=Int(1e5), numruns=10,
-                      tstops=0.0:5.0:80.0)
-plot(wp, title="NAND Gate DAE - Timeseries Errors (High Tolerances)")
+for view in plot_views(report; lanes = (:endpoint,))
+    display(plot(view))
+end
 ```
 
+### Dense Interpolation Work-Precision
+
+Continuous $L^2$ error tests each solver interpolant over the integration
+interval.
+
 ```julia
-abstols = 1.0 ./ 10.0 .^ (6:8)
-reltols = 1.0 ./ 10.0 .^ (2:4)
-
-setups = [
-    Dict(:prob_choice => 1, :alg=>Rosenbrock23()),
-    Dict(:prob_choice => 1, :alg=>Rodas4()),
-    Dict(:prob_choice => 1, :alg=>Rodas5P()),
-    Dict(:prob_choice => 1, :alg=>FBDF()),
-    Dict(:prob_choice => 1, :alg=>NordsieckBDF()),
-    Dict(:prob_choice => 2, :alg=>IDA()),
-    Dict(:prob_choice => 2, :alg=>DASKR.daskr())
-]
-
-wp = WorkPrecisionSet(probs, abstols, reltols, setups; error_estimate=:l2,
-                      save_everystep=false, appxsol=refs, 
-                      maxiters=Int(1e5), numruns=10,
-                      tstops=0.0:5.0:80.0)
-plot(wp, title="NAND Gate DAE - Timeseries Errors (Medium Tolerances)")
+for view in plot_views(report; lanes = (:dense_output,))
+    display(plot(view))
+end
 ```
 
-### Low Tolerances (High Accuracy)
+### Summary
 
-This measures performance when high accuracy is needed.
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (7:12)
-reltols = 1.0 ./ 10.0 .^ (4:9)
-
-setups = [
-    Dict(:prob_choice => 1, :alg=>Rodas5P()),
-    Dict(:prob_choice => 1, :alg=>Rodas4()),
-    Dict(:prob_choice => 1, :alg=>FBDF()),
-    Dict(:prob_choice => 1, :alg=>QNDF()),
-    Dict(:prob_choice => 1, :alg=>NordsieckBDF()),
-    Dict(:prob_choice => 1, :alg=>radau()),
-    Dict(:prob_choice => 1, :alg=>RadauIIA5()),
-    Dict(:prob_choice => 2, :alg=>IDA()),
-    Dict(:prob_choice => 2, :alg=>DASKR.daskr())
-]
-
-wp = WorkPrecisionSet(probs, abstols, reltols, setups;
-                      save_everystep=false, appxsol=refs, 
-                      maxiters=Int(1e5), numruns=10,
-                      tstops=0.0:5.0:80.0)
-plot(wp, title="NAND Gate DAE - Work-Precision (Low Tolerances)")
-```
-
-```julia
-wp = WorkPrecisionSet(probs, abstols, reltols, setups; error_estimate=:l2,
-                      save_everystep=false, appxsol=refs, 
-                      maxiters=Int(1e5), numruns=10,
-                      tstops=0.0:5.0:80.0)
-plot(wp, title="NAND Gate DAE - Timeseries Errors (Low Tolerances)")
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report; error_floor = 1e-13))
 ```
 
 ## Analysis of Key Nodes

@@ -30,7 +30,7 @@ Each DAE is written symbolically in ModelingToolkit, with physically meaningful 
 
 ```julia
 using OrdinaryDiffEq, DiffEqDevTools, Sundials, ModelingToolkit, ODEInterfaceDiffEq,
-      Plots, DASSL, DASKR, StaticArrays
+      Plots, DASSL, DASKR, StaticArrays, SciMLLogging
 using OrdinaryDiffEqBDF, OrdinaryDiffEqRosenbrock
 using LinearAlgebra, SparseArrays
 using SymbolicIndexingInterface: getsym, remake_buffer
@@ -441,210 +441,82 @@ p6 = plot(spring_ref, title = "Mass-Spring", legend = :topright)
 plot(p4, p5, p6, layout = (1, 3), size = (1200, 400))
 ```
 
-## Work-Precision Benchmarks
+## Work-Precision Diagrams
 
-### Index-1 DAE: RLC Circuit
+Each compiled system is benchmarked via `DiffEqDevTools.autobenchmark` with the
+`DAE` profile on the mass-matrix / `@mtkcompile` formulation
+(`include_dae_residual = false`), plus the out-of-place `StaticArrays` variant
+with `Rodas5P` supplied via `extra_setups`. For the Mass-Spring system (which
+uses a `DiscreteCallback` at `t = 0.1`), `ODEInterfaceDiffEq` solvers (`:radau`,
+`:rodas`, `:seulex`) are excluded because they do not support callbacks.
 
 ```julia
-abstols = 1.0 ./ 10.0 .^ (5:8)
-reltols = 1.0 ./ 10.0 .^ (1:4)
+abstols = 1.0 ./ 10.0 .^ (3:12)
+reltols = 1.0 ./ 10.0 .^ (1:10)
 
-# RLC Circuit Work-Precision
-setups_rlc = [
-    Dict(:prob_choice => 1, :alg=>Rosenbrock23()),
-    Dict(:prob_choice => 1, :alg=>Rodas5P()),
-    Dict(:prob_choice => 1, :alg=>CVODE_BDF()),
-    Dict(:prob_choice => 1, :alg=>FBDF()),
-    Dict(:prob_choice => 1, :alg=>QNDF()),
-    Dict(:prob_choice => 1, :alg=>NordsieckBDF()),
-    Dict(:prob_choice => 2, :alg=>Rodas4()),
-    Dict(:prob_choice => 2, :alg=>Rodas5P())
-]
-
-wp_rlc = WorkPrecisionSet(all_probs[1], abstols, reltols, setups_rlc;
-    save_everystep = false, appxsol = all_refs[1], maxiters = Int(1e5), numruns = 10)
-plot(wp_rlc, title = "RLC Circuit (Index-1) Work-Precision")
+linear_reports = map(zip(all_probs, all_refs, system_names)) do (probs, refs, name)
+    has_cb = haskey(probs[1].kwargs, :callback)
+    ex = has_cb ? [:radau, :rodas, :seulex] : Symbol[]
+    profile = DAE(
+        coverage = :comprehensive,
+        outputs = (:endpoint, :dense),
+        external = :available,
+        include_mass_matrix = true,
+        include_dae_residual = false,
+        exclude = ex,
+        extra_setups = [
+            Dict{Symbol, Any}(
+                :prob_choice => 2,
+                :alg => Rodas5P(),
+                :name => "Rodas5P (Static)",
+                :spec_id => :rodas5p_static,
+            ),
+        ],
+        abstols = abstols,
+        reltols = reltols,
+        numruns = 10,
+        maxiters = Int(1e5),
+        timeout = 60.0,
+    )
+    autobenchmark(
+        probs[1], profile;
+        static_prob = probs[2],
+        reference = refs,
+        env = @__MODULE__,
+        best_ranking = :pareto,
+        problem_name = name,
+        verbose = SciMLLogging.None(),
+    )
+end;
 ```
 
-### Index-2 DAE: Two Interconnected Masses
+## Endpoint Work-Precision
 
 ```julia
-setups_masses = [
-    #Dict(:prob_choice => 2, :alg=>Rosenbrock23()),
-    Dict(:prob_choice => 1, :alg=>Rodas5P()),
-    #Dict(:prob_choice => 1, :alg=>CVODE_BDF()),
-    Dict(:prob_choice => 1, :alg=>FBDF()),
-    Dict(:prob_choice => 1, :alg=>QNDF()),
-    Dict(:prob_choice => 1, :alg=>NordsieckBDF()),
-    Dict(:prob_choice => 2, :alg=>Rodas4()),
-    Dict(:prob_choice => 2, :alg=>Rodas5P())
-]
-
-wp_masses = WorkPrecisionSet(all_probs[2], abstols, reltols, setups_masses;
-    save_everystep = false, appxsol = all_refs[2], maxiters = Int(1e5), numruns = 10)
-plot(wp_masses, title = "Two Masses (Index-2) Work-Precision")
-```
-
-### Index-2 DAE: RL Network
-
-```julia
-#=
-setups_rl = [
-    Dict(:prob_choice => 1, :alg=>Rosenbrock23()),
-    Dict(:prob_choice => 1, :alg=>Rodas5P()),
-    #Dict(:prob_choice => 1, :alg=>CVODE_BDF()),
-    Dict(:prob_choice => 1, :alg=>FBDF()),
-    Dict(:prob_choice => 1, :alg=>QNDF()),
-    Dict(:prob_choice => 1, :alg=>NordsieckBDF()),
-    Dict(:prob_choice => 2, :alg=>Rodas4()),
-    Dict(:prob_choice => 2, :alg=>Rodas5P()),
-]
-
-wp_rl = WorkPrecisionSet(all_probs[3], abstols, reltols, setups_rl;
-                        save_everystep=false, appxsol=all_refs[3], maxiters=Int(1e5), numruns=10)
-plot(wp_rl, title="RL Network (Index-2) Work-Precision")
-=#
-```
-
-### Index-3 DAE: Cart Pendulum
-
-```julia
-setups_cart = [
-    Dict(:prob_choice => 1, :alg=>Rosenbrock23()),
-    Dict(:prob_choice => 1, :alg=>Rodas5P()),
-    #Dict(:prob_choice => 1, :alg=>CVODE_BDF()),
-    Dict(:prob_choice => 1, :alg=>FBDF()),
-    Dict(:prob_choice => 1, :alg=>QNDF()),
-    Dict(:prob_choice => 1, :alg=>NordsieckBDF()),
-    Dict(:prob_choice => 2, :alg=>Rodas4()),
-    Dict(:prob_choice => 2, :alg=>Rodas5P())
-]
-
-wp_cart = WorkPrecisionSet(all_probs[4], abstols, reltols, setups_cart;
-    save_everystep = false, appxsol = all_refs[4], maxiters = Int(1e5), numruns = 10)
-plot(wp_cart, title = "Cart Pendulum (Index-3) Work-Precision")
-```
-
-### Index-1 DAE: Electric Generator
-
-```julia
-setups_gen = [
-    Dict(:prob_choice => 1, :alg=>Rosenbrock23()),
-    Dict(:prob_choice => 1, :alg=>Rodas5P()),
-    Dict(:prob_choice => 1, :alg=>CVODE_BDF()),
-    Dict(:prob_choice => 1, :alg=>FBDF()),
-    Dict(:prob_choice => 1, :alg=>QNDF()),
-    Dict(:prob_choice => 1, :alg=>NordsieckBDF()),
-    Dict(:prob_choice => 2, :alg=>Rodas4()),
-    Dict(:prob_choice => 2, :alg=>Rodas5P())
-]
-
-wp_gen = WorkPrecisionSet(all_probs[5], abstols, reltols, setups_gen;
-    save_everystep = false, appxsol = all_refs[5], maxiters = Int(1e5), numruns = 10)
-plot(wp_gen, title = "Electric Generator (Index-1) Work-Precision")
-```
-
-### Index-3 DAE: Damped Mass-Spring System
-
-```julia
-setups_spring = [
-    Dict(:prob_choice => 1, :alg=>Rosenbrock23()),
-    Dict(:prob_choice => 1, :alg=>Rodas5P()),
-    #Dict(:prob_choice => 1, :alg=>CVODE_BDF()),
-    Dict(:prob_choice => 1, :alg=>FBDF()),
-    Dict(:prob_choice => 1, :alg=>QNDF()),
-    Dict(:prob_choice => 1, :alg=>NordsieckBDF()),
-    Dict(:prob_choice => 2, :alg=>Rodas4()),
-    Dict(:prob_choice => 2, :alg=>Rodas5P())
-]
-
-wp_spring = WorkPrecisionSet(all_probs[6], abstols, reltols, setups_spring;
-    save_everystep = false, appxsol = all_refs[6], maxiters = Int(1e5), numruns = 10)
-plot(wp_spring, title = "Mass-Spring (Index-3) Work-Precision")
-```
-
-## Low Tolerances Analysis
-
-```julia
-abstols_low = 1.0 ./ 10.0 .^ (7:12)
-reltols_low = 1.0 ./ 10.0 .^ (4:9)
-
-all_setups = [
-    Dict(:prob_choice => 1, :alg=>Rosenbrock23()),
-    Dict(:prob_choice => 1, :alg=>Rodas4()),
-    Dict(:prob_choice => 1, :alg=>Rodas5P()),
-    #Dict(:prob_choice => 1, :alg=>CVODE_BDF()),
-    Dict(:prob_choice => 1, :alg=>FBDF()),
-    Dict(:prob_choice => 1, :alg=>QNDF()),
-    Dict(:prob_choice => 1, :alg=>NordsieckBDF()),
-    Dict(:prob_choice => 2, :alg=>Rodas5P())
-]
-
-# Generate work-precision plots for all systems at low tolerances
-for (i, (probs, refs, name)) in enumerate(zip(all_probs, all_refs, system_names))
-    wp = WorkPrecisionSet(probs, abstols_low, reltols_low, all_setups;
-        save_everystep = false, appxsol = refs, maxiters = Int(1e5), numruns = 10)
-    p = plot(wp, title = "$name - Low Tolerances")
-    display(p)
+for (name, report) in zip(system_names, linear_reports)
+    for view in plot_views(report; lanes = (:endpoint,))
+        display(plot(view; title = "$name — Endpoint"))
+    end
 end
 ```
 
-## High Tolerances Analysis
+## Dense Interpolation Work-Precision
 
-This measures performance when just needing a reasonable answer quickly.
+Continuous $L^2$ error tests each solver interpolant over the integration
+interval.
 
 ```julia
-abstols_high = 1.0 ./ 10.0 .^ (3:6)
-reltols_high = 1.0 ./ 10.0 .^ (1:4)
-
-# High tolerance setups - focus on speed
-high_setups = [
-    Dict(:prob_choice => 1, :alg=>Rosenbrock23()),
-    Dict(:prob_choice => 1, :alg=>Rodas5P()),
-    #Dict(:prob_choice => 1, :alg=>CVODE_BDF()),
-    Dict(:prob_choice => 1, :alg=>FBDF()),
-    Dict(:prob_choice => 1, :alg=>QNDF()),
-    Dict(:prob_choice => 1, :alg=>NordsieckBDF()),
-    Dict(:prob_choice => 2, :alg=>Rodas5P())
-]
-
-for (i, (probs, refs, name)) in enumerate(zip(all_probs, all_refs, system_names))
-    wp = WorkPrecisionSet(probs, abstols_high, reltols_high, high_setups;
-        save_everystep = false, appxsol = refs, maxiters = Int(1e5), numruns = 10)
-    p = plot(wp, title = "$name - High Tolerances")
-    display(p)
+for (name, report) in zip(system_names, linear_reports)
+    for view in plot_views(report; lanes = (:dense_output,))
+        display(plot(view; title = "$name — Dense L2"))
+    end
 end
 ```
 
-## Summary Comparison
+## Summary
 
-```julia
-# Create summary comparison of all DAE types
-plot_array = []
-for (i, (probs, refs, name)) in enumerate(zip(all_probs, all_refs, system_names))
-    wp = WorkPrecisionSet(probs, abstols, reltols, all_setups;
-        save_everystep = false, appxsol = refs, maxiters = Int(1e5), numruns = 10)
-    p = plot(wp, title = name, legend = false, titlefont = font(10))
-    push!(plot_array, p)
-end
-
-plot(plot_array..., layout = (2, 3), size = (1500, 800))
-```
-
-## Timeseries Error Analysis
-
-```julia
-# Analyze L2 timeseries errors
-abstols_ts = 1.0 ./ 10.0 .^ (5:8)
-reltols_ts = 1.0 ./ 10.0 .^ (2:5)
-
-for (i, (probs, refs, name)) in enumerate(zip(all_probs, all_refs, system_names))
-    wp = WorkPrecisionSet(probs, abstols_ts, reltols_ts, all_setups;
-        error_estimate = :l2, save_everystep = false, appxsol = refs,
-        maxiters = Int(1e5), numruns = 10)
-    p = plot(wp, title = "$name - L2 Timeseries Error")
-    display(p)
-end
+```julia; wrap = false; results = "md2html"
+Base.Text(join([report_summary_markdown(r) for r in linear_reports], "\n\n"))
 ```
 
 ```julia, echo = false
