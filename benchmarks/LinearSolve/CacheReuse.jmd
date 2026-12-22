@@ -226,6 +226,84 @@ What this does *not* show: changed-sparsity-pattern updates (a rebuild, by desig
 and multi-threaded interactions. Problem sizes are fixed per family; the size
 dependence of these ratios is covered by the SparseDirect document's sweep.
 
+## Declarative Work-Precision & Cache Reuse
+
+The sections below run `SciMLBenchmarkTools.autobenchmark` with
+`DenseLinearSolve` and `SparseLinearSolve` on the dense (`N = 500`) and
+sparse (`N = 40_000`) cache-reuse problems above, measuring both
+fresh-factorization (`:factorize`) and cached re-solve (`:resolve`) lanes with
+Pareto ranking.
+
+### Dense
+
+```julia
+using SciMLBenchmarkTools
+
+mkl_works = try
+    solve(LinearProblem(Matrix(8.0I, 8, 8), ones(8)), MKLLUFactorization())
+    true
+catch
+    false
+end
+
+A_d, _, b_d, _ = make_problem(:dense)
+prob_dense = LinearProblem(A_d, b_d)
+
+dense_profile = DenseLinearSolve(
+    coverage = :comprehensive,
+    outputs = (:factorize, :resolve),
+    include_cache_reuse = true,
+    exclude = mkl_works ? Symbol[] : [:mkl_lu],
+    numruns = 20,
+    timeout = 30.0,
+)
+dense_report = autobenchmark(
+    prob_dense, dense_profile;
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "CacheReuseDense",
+)
+for view in plot_views(dense_report; lanes = (:factorize, :resolve))
+    display(plot(view))
+end
+```
+
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(dense_report))
+```
+
+### Sparse
+
+`:paru` is excluded from the repeated `autobenchmark` sweep for the GC-accounting
+reason documented in `SparseDirect.jmd`.
+
+```julia
+A_s, _, b_s, _ = make_problem(:sparse)
+prob_sparse = LinearProblem(A_s, b_s)
+
+sparse_profile = SparseLinearSolve(
+    coverage = :comprehensive,
+    outputs = (:factorize, :resolve),
+    include_cache_reuse = true,
+    exclude = [:paru],
+    numruns = 10,
+    timeout = 60.0,
+)
+sparse_report = autobenchmark(
+    prob_sparse, sparse_profile;
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "CacheReuseSparse",
+)
+for view in plot_views(sparse_report; lanes = (:factorize, :resolve))
+    display(plot(view))
+end
+```
+
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(sparse_report))
+```
+
 ## Appendix
 
 ```julia, echo = false
