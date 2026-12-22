@@ -108,7 +108,7 @@ function julia_kernel_runner(rhos::Vector{T}, method, tol) where {T}
     alg = method == "GPUTsit5 (PI)" ? GPUTsit5() : GPUTsit5IController()
     call() = CUDA.@sync DiffEqGPU.vectorized_asolve(
         probs, prob, alg; dt = T(0.01), reltol = T(tol), abstol = T(tol / 1000),
-        save_everystep = false
+        save_everystep = false, save_start = false
     )
     function host()
         _, us = call()
@@ -129,7 +129,7 @@ function julia_lowlevel_runner(rhos::Vector{T}, tol) where {T}
         probs = CuArray([DiffEqGPU.make_prob_compatible(remake(prob; p = SVector(rho))) for rho in rhos])
         _, us = CUDA.@sync DiffEqGPU.vectorized_asolve(
             probs, prob, GPUTsit5(); dt = T(0.01), reltol = T(tol), abstol = T(tol / 1000),
-            save_everystep = false
+            save_everystep = false, save_start = false
         )
         states = endpoint_matrix(Array(us)[end, :])
         @assert size(states) == (length(rhos), 3)
@@ -336,7 +336,7 @@ let T = Float64, n = 2^21, tol = 1.0e-7
     t_upload = minimum(@elapsed(CUDA.@sync(CuArray(cpu_probs))) for _ in 1:5)
     asolve() = DiffEqGPU.vectorized_asolve(
         probs, prob, GPUTsit5(); dt = T(0.01), reltol = T(tol), abstol = T(tol / 1000),
-        save_everystep = false
+        save_everystep = false, save_start = false
     )
     _, us = CUDA.@sync asolve()
     t_solve = minimum(@elapsed(CUDA.@sync asolve()) for _ in 1:5)
