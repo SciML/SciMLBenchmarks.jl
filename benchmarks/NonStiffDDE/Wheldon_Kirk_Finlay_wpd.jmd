@@ -18,8 +18,10 @@ y_2'(t) &= \frac{100y_1(t)}{1 + 40y_2(t)} - 2.43y_2(t)
 using DelayDiffEq, DiffEqDevTools, Plots, SciMLLogging
 using OrdinaryDiffEqLowOrderRK, OrdinaryDiffEqTsit5, OrdinaryDiffEqVerner
 using OrdinaryDiffEqNonlinearSolve: NLFunctional
-using DDEProblemLibrary: prob_dde_DDETST_A2 as prob
+using DDEProblemLibrary: prob_dde_DDETST_A2
 gr()
+
+prob = remake(prob_dde_DDETST_A2; calck = true)
 
 sol = solve(prob, MethodOfSteps(Vern9(); fpsolve = NLFunctional(; max_iter = 1000));
     reltol = 1e-14, abstol = 1e-14)
@@ -28,7 +30,10 @@ plot(sol)
 
 The benchmark suite is generated automatically via `DiffEqDevTools.autobenchmark`
 with `NonstiffDDE`, wrapping loaded `OrdinaryDiffEq` explicit Runge-Kutta solvers
-with `MethodOfSteps(; fpsolve = NLFunctional(; max_iter = 1000))`. `BS5` is excluded because it overshoots into `y₁(t - 20) < 0` at loose tolerance, triggering a `DomainError` in `y₁(t - 20)^(5/4)`.
+with `MethodOfSteps(; fpsolve = NLFunctional(; max_iter = 1000))`. `calck = true`
+is forwarded on `prob` because the `:endpoint` lane sets `save_everystep = false`,
+which otherwise leaves `DelayDiffEq`'s history ODE cache with `calck = false` and
+corrupts `DP5`'s dense history interpolation. `BS5` is excluded because it overshoots into `y₁(t - 20) < 0` at loose tolerance, triggering a `DomainError` in `y₁(t - 20)^(5/4)`.
 
 ```julia
 abstols = 1.0 ./ 10.0 .^ (4:11)

@@ -535,7 +535,8 @@ t0 = 0.0
 times = (t0, t0 + 365.0 * 5)  # 2 year simulation for benchmarking
 
 prob = DDEProblem{true}(ewing_dde, u0, h, times, parameters;
-    dependent_lags = (deplag_1, deplag_2, deplag_3, deplag_4, deplag_5, deplag_6))
+    dependent_lags = (deplag_1, deplag_2, deplag_3, deplag_4, deplag_5, deplag_6),
+    calck = true)
 
 # Reference solution
 sol = solve(prob, MethodOfSteps(Vern9());
@@ -549,7 +550,10 @@ plot(sol, vars = [1, 2, 3, 4], title = "Life Stages",
 
 The benchmark suite is generated automatically via `DiffEqDevTools.autobenchmark`
 with `NonstiffDDE`, wrapping loaded `OrdinaryDiffEq` explicit Runge-Kutta solvers
-with `MethodOfSteps`.
+with `MethodOfSteps`. `calck = true` is forwarded on `prob` because the
+`:endpoint` lane sets `save_everystep = false`, which otherwise leaves
+`DelayDiffEq`'s history ODE cache with `calck = false` and breaks `DP5`'s dense
+history interpolation.
 
 ```julia
 abstols = 1.0 ./ 10.0 .^ (8:13)
