@@ -5,7 +5,7 @@ author: Chris Rackauckas
 
 # SDE Basic Weak Work-Precision Diagrams
 
-In this notebook we will run some benchmarks for the weak error on some simple sample SDEs. The weak error is defined as:
+In this notebook we will run some benchmarks for the weak error on some simple sample SDEs using `DiffEqDevTools.autobenchmark` with `NonstiffSDE(error_mode = :weak, ...)`. The weak error is defined as:
 
 ```math
 E_W = \mathbb{E}[Y_\delta(t)] - \mathbb{E}[Y(t)]
@@ -27,17 +27,38 @@ Thus in each case, we will determine the variance of the true solution and use t
 
 ```julia
 using StochasticDiffEq, DiffEqDevTools, ParameterizedFunctions, SDEProblemLibrary
-using Plots;
+using SciMLLogging
+using Plots
 gr()
 import SDEProblemLibrary: prob_sde_additive,
                           prob_sde_linear, prob_sde_wave
 const N = 1000
+const RELTOLS = 1.0 ./ 10.0 .^ (1:5)
+const ABSTOLS = RELTOLS
+const DTS = 1.0 ./ 5.0 .^ ((1:length(RELTOLS)) .+ 1)
+const SAMPLE_SIZE = Int[10; 1e2; 1e3; 1e4]
 weak_results = NamedTuple[]
-function record_weak_results!(problem, set_name, wp, se, names)
-    length(names) == length(wp) ||
-        throw(ArgumentError("$problem ($set_name): $(length(names)) method names for $(length(wp)) work-precision results"))
-    methods = [(name=names[i], errors=Float64.(getproperty.(wp[i].errors, :weak_final)), times=Float64.(wp[i].times)) for i in eachindex(names)]
-    push!(weak_results, (problem=problem, set=set_name, line=Float64(se[3]), methods=methods))
+function record_weak_results!(problem, wp_set, se)
+    methods = [
+        (
+            name = wp.name,
+            errors = Float64.(getproperty(wp.errors, wp_set.error_estimate)),
+            times = Float64.(wp.times),
+        ) for wp in wp_set.wps
+    ]
+    push!(weak_results, (problem = problem, line = Float64(se[3]), methods = methods))
+end
+function plot_weak_views(report, se_line)
+    for view in plot_views(report; lanes = (:weak,))
+        p = plot(view)
+        wp_set = last(view)
+        finite_times = [t for wp in wp_set.wps for t in wp.times if isfinite(t) && t > 0]
+        if !isempty(finite_times) && isfinite(se_line) && se_line > 0
+            plot!(p, [se_line; se_line], [minimum(finite_times), maximum(finite_times)];
+                color = :red, linestyle = :dash, label = "Sample Error: 1000", lw = 3)
+        end
+        display(p)
+    end
 end
 ```
 
@@ -53,68 +74,42 @@ where $\alpha=\frac{1}{10}$ and $\beta=\frac{1}{20}$. Actual Solution:
 X_{t}=\frac{1}{\sqrt{1+t}}X_{0}+\frac{\beta}{\sqrt{1+t}}\left(t+\alpha W_{t}\right).
 ```
 
-```julia
-prob = prob_sde_additive
-
-reltols = 1.0 ./ 10.0 .^ (1:5)
-abstols = reltols#[0.0 for i in eachindex(reltols)]
-setups = [Dict(:alg=>EM(), :dts=>1.0 ./ 5.0 .^ ((1:length(reltols)) .+ 1))
-          Dict(:alg=>RKMil(), :dts=>1.0 ./ 5.0 .^ ((1:length(reltols)) .+ 1), :adaptive=>false)
-          Dict(:alg=>SRIW1(), :dts=>1.0 ./ 5.0 .^ ((1:length(reltols)) .+ 1), :adaptive=>false)
-          Dict(:alg=>SRA1(), :dts=>1.0 ./ 5.0 .^ ((1:length(reltols)) .+ 1), :adaptive=>false)
-          Dict(:alg=>SRA1())
-          Dict(:alg=>SRIW1())]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups; numruns_error = N,
-    save_everystep = false,
-    parallel_type = :none,
-    error_estimate = :weak_final)#
-plot(wp)
-```
+with exact final expectation $\mathbb{E}[X_1] = (1 + \beta)/\sqrt{2}$.
 
 ```julia
-sample_size = Int[10; 1e2; 1e3; 1e4]
-se = get_sample_errors(prob, setups[6], numruns = sample_size,
+prob_add = prob_sde_additive
+expected_add = (prob_add.u0 + prob_add.p[2] * prob_add.tspan[2]) / sqrt(1 + prob_add.tspan[2])
+
+profile_add = NonstiffSDE(
+    coverage = :comprehensive,
+    error_mode = :weak,
+    noise_type = :additive,
+    abstols = ABSTOLS,
+    reltols = RELTOLS,
+    dts = DTS,
+    expected_value = expected_add,
+    numruns = 20,
+    numruns_error = N,
+    parallel_type = :threads,
+    maxiters = Int(1e7),
+    timeout = 60.0,
+)
+report_add = autobenchmark(
+    prob_add, profile_add;
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "Additive Noise Weak SDE",
+    verbose = SciMLLogging.None(),
+)
+se_add = get_sample_errors(prob_add, Dict(:alg => SRIW1()), numruns = SAMPLE_SIZE,
+    save_everystep = false, parallel_type = :threads,
     sample_error_runs = 100_000, solution_runs = 100)
-record_weak_results!("Additive noise", "first set", wp, se, ["EM (fixed)", "RKMil (fixed)", "SRIW1 (fixed)", "SRA1 (fixed)", "SRA1 (adaptive)", "SRIW1 (adaptive)"])
+record_weak_results!("Additive noise", report_add.lanes[:weak], se_add)
+plot_weak_views(report_add, se_add[3])
 ```
 
-```julia
-times = [wp[i].times for i in 1:length(wp)]
-times = [minimum(minimum(t) for t in times), maximum(maximum(t) for t in times)]
-plot!([se[3]; se[3]], times, color = :red,
-    linestyle = :dash, label = "Sample Error: 1000", lw = 3)
-```
-
-```julia
-prob = prob_sde_additive
-
-reltols = 1.0 ./ 10.0 .^ (1:5)
-abstols = reltols#[0.0 for i in eachindex(reltols)]
-setups = [Dict(:alg=>SRA1())
-          Dict(:alg=>SRA2())
-          Dict(:alg=>SRA3())
-          Dict(:alg=>SOSRA())
-          Dict(:alg=>SOSRA2())]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups; numruns_error = N,
-    save_everystep = false,
-    maxiters = 1e7,
-    parallel_type = :none,
-    error_estimate = :weak_final)
-plot(wp)
-```
-
-```julia
-sample_size = Int[10; 1e2; 1e3; 1e4]
-se = get_sample_errors(prob, setups[4], numruns = sample_size,
-    sample_error_runs = 100_000, solution_runs = 100)
-record_weak_results!("Additive noise", "second set", wp, se, ["SRA1", "SRA2", "SRA3", "SOSRA", "SOSRA2"])
-```
-
-```julia
-times = [wp[i].times for i in 1:length(wp)]
-times = [minimum(minimum(t) for t in times), maximum(maximum(t) for t in times)]
-plot!([se[3]; se[3]], times, color = :red,
-    linestyle = :dash, label = "Sample Error: 1000", lw = 3)
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report_add))
 ```
 
 ### Scalar Noise
@@ -131,71 +126,44 @@ where $\alpha=1.01$ and $\beta=0.87$. Actual Solution:
 X_{t}=X_{0}e^{\left(\alpha-\frac{\beta^{2}}{2}\right)t+\beta W_{t}}.
 ```
 
-```julia
-prob = prob_sde_linear
-
-reltols = 1.0 ./ 10.0 .^ (1:5)
-abstols = reltols#[0.0 for i in eachindex(reltols)]
-
-setups = [Dict(:alg=>SRIW1())
-          Dict(:alg=>EM(), :dts=>1.0 ./ 5.0 .^ ((1:length(reltols)) .+ 1))
-          Dict(:alg=>RKMil(), :dts=>1.0 ./ 5.0 .^ ((1:length(reltols)) .+ 1), :adaptive=>false)
-          Dict(:alg=>SRIW1(), :dts=>1.0 ./ 5.0 .^ ((1:length(reltols)) .+ 1), :adaptive=>false)]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups; numruns_error = N,
-    save_everystep = false,
-    maxiters = 1e7,
-    parallel_type = :none,
-    error_estimate = :weak_final)
-plot(wp)
-```
+with exact final expectation $\mathbb{E}[X_1] = X_0 e^{\alpha}$.
 
 ```julia
-sample_size = Int[10; 1e2; 1e3; 1e4]
-se = get_sample_errors(prob, setups[1], numruns = sample_size,
+prob_lin = prob_sde_linear
+expected_lin = prob_lin.u0 * exp(1.01 * prob_lin.tspan[2])
+
+profile_lin = NonstiffSDE(
+    coverage = :comprehensive,
+    error_mode = :weak,
+    noise_type = :diagonal,
+    # RI5 diverges to NaN slowly on linear multiplicative noise.
+    exclude = [:ri5],
+    abstols = ABSTOLS,
+    reltols = RELTOLS,
+    dts = DTS,
+    expected_value = expected_lin,
+    numruns = 20,
+    numruns_error = N,
+    parallel_type = :threads,
+    maxiters = Int(1e7),
+    timeout = 60.0,
+)
+report_lin = autobenchmark(
+    prob_lin, profile_lin;
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "Linear Scalar Noise Weak SDE",
+    verbose = SciMLLogging.None(),
+)
+se_lin = get_sample_errors(prob_lin, Dict(:alg => SRIW1()), numruns = SAMPLE_SIZE,
+    save_everystep = false, parallel_type = :threads,
     sample_error_runs = 100_000, solution_runs = 100)
-record_weak_results!("Linear scalar noise", "first set", wp, se, ["SRIW1 (adaptive)", "EM (fixed)", "RKMil (fixed)", "SRIW1 (fixed)"])
+record_weak_results!("Linear scalar noise", report_lin.lanes[:weak], se_lin)
+plot_weak_views(report_lin, se_lin[3])
 ```
 
-```julia
-times = [wp[i].times for i in 1:length(wp)]
-times = [minimum(minimum(t) for t in times), maximum(maximum(t) for t in times)]
-plot!([se[3]; se[3]], times, color = :red,
-    linestyle = :dash, label = "Sample Error: 1000", lw = 3)
-```
-
-```julia
-prob = prob_sde_linear
-
-reltols = 1.0 ./ 10.0 .^ (1:5)
-abstols = reltols#[0.0 for i in eachindex(reltols)]
-
-setups = [Dict(:alg=>EM(), :dts=>1.0 ./ 5.0 .^ ((1:length(reltols)) .+ 2))
-          Dict(:alg=>RKMil(), :dts=>1.0 ./ 5.0 .^ ((1:length(reltols)) .+ 2), :adaptive=>false)
-          Dict(:alg=>SRI())
-          Dict(:alg=>SRIW1())
-          Dict(:alg=>SRIW2())
-          Dict(:alg=>SOSRI())
-          Dict(:alg=>SOSRI2())]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups; numruns_error = N,
-    save_everystep = false,
-    maxiters = 1e7,
-    parallel_type = :none,
-    error_estimate = :weak_final)
-plot(wp)
-```
-
-```julia
-sample_size = Int[10; 1e2; 1e3; 1e4]
-se = get_sample_errors(prob, setups[6], numruns = sample_size,
-    sample_error_runs = 100_000, solution_runs = 100)
-record_weak_results!("Linear scalar noise", "second set", wp, se, ["EM (fixed)", "RKMil (fixed)", "SRI", "SRIW1", "SRIW2", "SOSRI", "SOSRI2"])
-```
-
-```julia
-times = [wp[i].times for i in 1:length(wp)]
-times = [minimum(minimum(t) for t in times), maximum(maximum(t) for t in times)]
-plot!([se[3]; se[3]], times, color = :red,
-    linestyle = :dash, label = "Sample Error: 1000", lw = 3)
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report_lin))
 ```
 
 ### Scalar Wave SDE
@@ -211,71 +179,37 @@ X_{t}=\arctan\left(\frac{1}{10}W_{t}+\tan\left(X_{0}\right)\right).
 ```
 
 ```julia
-prob = prob_sde_wave
+prob_wave = prob_sde_wave
 
-reltols = 1.0 ./ 10.0 .^ (1:5)
-abstols = reltols#[0.0 for i in eachindex(reltols)]
-
-setups = [Dict(:alg=>EM(), :dts=>1.0 ./ 5.0 .^ ((1:length(reltols)) .+ 1))
-          Dict(:alg=>RKMil(), :dts=>1.0 ./ 5.0 .^ ((1:length(reltols)) .+ 1), :adaptive=>false)
-          Dict(:alg=>SRIW1(), :dts=>1.0 ./ 5.0 .^ ((1:length(reltols)) .+ 1), :adaptive=>false)
-          Dict(:alg=>SRIW1())]
-
-wp = WorkPrecisionSet(prob, abstols, reltols, setups; numruns_error = N,
-    save_everystep = false,
-    maxiters = 1e7,
-    parallel_type = :none,
-    error_estimate = :weak_final)
-plot(wp)
-```
-
-```julia
-sample_size = Int[10; 1e2; 1e3; 1e4]
-se = get_sample_errors(prob, setups[4], numruns = sample_size,
+profile_wave = NonstiffSDE(
+    coverage = :comprehensive,
+    error_mode = :weak,
+    noise_type = :diagonal,
+    abstols = ABSTOLS,
+    reltols = RELTOLS,
+    dts = DTS,
+    numruns = 20,
+    numruns_error = N,
+    parallel_type = :threads,
+    maxiters = Int(1e7),
+    timeout = 60.0,
+)
+report_wave = autobenchmark(
+    prob_wave, profile_wave;
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "Scalar Wave Weak SDE",
+    verbose = SciMLLogging.None(),
+)
+se_wave = get_sample_errors(prob_wave, Dict(:alg => SRIW1()), numruns = SAMPLE_SIZE,
+    save_everystep = false, parallel_type = :threads,
     sample_error_runs = 100_000, solution_runs = 100)
-record_weak_results!("Scalar wave", "first set", wp, se, ["EM (fixed)", "RKMil (fixed)", "SRIW1 (fixed)", "SRIW1 (adaptive)"])
+record_weak_results!("Scalar wave", report_wave.lanes[:weak], se_wave)
+plot_weak_views(report_wave, se_wave[3])
 ```
 
-```julia
-times = [wp[i].times for i in 1:length(wp)]
-times = [minimum(minimum(t) for t in times), maximum(maximum(t) for t in times)]
-plot!([se[3]; se[3]], times, color = :red,
-    linestyle = :dash, label = "Sample Error: 1000", lw = 3)
-```
-
-```julia
-prob = prob_sde_wave
-
-reltols = 1.0 ./ 10.0 .^ (1:5)
-abstols = reltols#[0.0 for i in eachindex(reltols)]
-
-setups = [Dict(:alg=>EM(), :dts=>1.0 ./ 5.0 .^ ((1:length(reltols)) .+ 2))
-          Dict(:alg=>RKMil(), :dts=>1.0 ./ 5.0 .^ ((1:length(reltols)) .+ 2), :adaptive=>false)
-          Dict(:alg=>SRI())
-          Dict(:alg=>SRIW1())
-          Dict(:alg=>SRIW2())
-          Dict(:alg=>SOSRI())
-          Dict(:alg=>SOSRI2())]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups; numruns_error = N,
-    save_everystep = false,
-    maxiters = 1e7,
-    parallel_type = :none,
-    error_estimate = :weak_final)
-plot(wp)
-```
-
-```julia
-sample_size = Int[10; 1e2; 1e3; 1e4]
-se = get_sample_errors(prob, setups[6], numruns = sample_size,
-    sample_error_runs = 100_000, solution_runs = 100)
-record_weak_results!("Scalar wave", "second set", wp, se, ["EM (fixed)", "RKMil (fixed)", "SRI", "SRIW1", "SRIW2", "SOSRI", "SOSRI2"])
-```
-
-```julia
-times = [wp[i].times for i in 1:length(wp)]
-times = [minimum(minimum(t) for t in times), maximum(maximum(t) for t in times)]
-plot!([se[3]; se[3]], times, color = :red,
-    linestyle = :dash, label = "Sample Error: 1000", lw = 3)
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report_wave))
 ```
 
 ## Summary
@@ -285,20 +219,20 @@ The lines below use each work-precision set and its own dashed sample-error line
 ```julia
 println("Weak work-precision results computed from the curves above:")
 for result in weak_results
-    reaching = NamedTuple{(:name, :time),Tuple{String,Float64}}[]
+    reaching = NamedTuple{(:name, :time), Tuple{String, Float64}}[]
     not_reached = String[]
     for method in result.methods
         qualifying_times = [time for (error, time) in zip(method.errors, method.times) if isfinite(error) && error <= result.line && isfinite(time) && time >= 0]
         if isempty(qualifying_times)
             push!(not_reached, method.name)
         else
-            push!(reaching, (name=method.name, time=minimum(qualifying_times)))
+            push!(reaching, (name = method.name, time = minimum(qualifying_times)))
         end
     end
-    sort!(reaching; by=r -> r.time)
-    ordered = isempty(reaching) ? "none" : join(["$(r.name) ($(round(r.time; sigdigits=3)) s)" for r in reaching], " < ")
+    sort!(reaching; by = r -> r.time)
+    ordered = isempty(reaching) ? "none" : join(["$(r.name) ($(round(r.time; sigdigits = 3)) s)" for r in reaching], " < ")
     not_reaching = isempty(not_reached) ? "none" : join(not_reached, ", ")
-    println("  $(result.problem) ($(result.set)), sample-error line = $(round(result.line; sigdigits=4)): reaching, cheapest first: $ordered; not reaching: $not_reaching")
+    println("  $(result.problem), sample-error line = $(round(result.line; sigdigits = 4)): reaching, cheapest first: $ordered; not reaching: $not_reaching")
 end
 ```
 
