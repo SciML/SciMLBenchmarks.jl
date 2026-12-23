@@ -110,10 +110,22 @@ plot(
 
 ### Work-Precision Diagram (Non-Commutative Noise)
 
+Adaptive catalog runs of `DRI1`, `RDI2WM`, `RI1`, `RI3`, `RI5`, and `RI6` abort with `DtLessThanMin` on this noise, so those methods are included at fixed step size.
+
 ```julia
 reltols = 1.0 ./ 4.0 .^ (1:4)
 abstols = reltols
 
+# Adaptive DRI1, RDI2WM, RI1, RI3, RI5, and RI6 abort with DtLessThanMin
+# on this non-commutative noise; rerun them at the fixed dts used above.
+nc_fixed_weak = (
+    (:dri1, DRI1(), "DRI1"),
+    (:rdi2wm, RDI2WM(), "RDI2WM"),
+    (:ri1, RI1(), "RI1"),
+    (:ri3, RI3(), "RI3"),
+    (:ri5, RI5(), "RI5"),
+    (:ri6, RI6(), "RI6"),
+)
 profile_nc = NonstiffSDE(
     coverage = :comprehensive,
     error_mode = :weak,
@@ -125,6 +137,17 @@ profile_nc = NonstiffSDE(
     parallel_type = :threads,
     maxiters = Int(1e7),
     timeout = 120.0,
+    exclude = first.(nc_fixed_weak),
+    extra_setups = [
+        Dict{Symbol, Any}(
+            :alg => alg,
+            :dts => dts,
+            :adaptive => false,
+            :name => name,
+            :spec_id => id,
+            :tags => [:fixed_step, :weak, :weak_srk, :sde],
+        ) for (id, alg, name) in nc_fixed_weak
+    ],
 )
 report_nc = autobenchmark(
     ensemble_prob, profile_nc;
