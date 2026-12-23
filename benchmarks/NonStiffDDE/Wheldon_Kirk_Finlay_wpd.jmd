@@ -15,252 +15,74 @@ y_2'(t) &= \frac{100y_1(t)}{1 + 40y_2(t)} - 2.43y_2(t)
 ```
 
 ```julia
-using DelayDiffEq, DiffEqDevTools, Plots
+using DelayDiffEq, DiffEqDevTools, Plots, SciMLLogging
 using OrdinaryDiffEqLowOrderRK, OrdinaryDiffEqTsit5, OrdinaryDiffEqVerner
 using OrdinaryDiffEqNonlinearSolve: NLFunctional
-using DDEProblemLibrary: prob_dde_DDETST_A2 as prob
+using DDEProblemLibrary: prob_dde_DDETST_A2
 gr()
+
+prob = remake(prob_dde_DDETST_A2; calck = true)
 
 sol = solve(prob, MethodOfSteps(Vern9(); fpsolve = NLFunctional(; max_iter = 1000));
     reltol = 1e-14, abstol = 1e-14)
-test_sol = TestSolution(sol)
 plot(sol)
 ```
 
-Each diagram is followed by a summary computed from its runs. It lists the tolerances at which a method produced no finite error and time (the solve failed, timed out or diverged), the smallest error each method reached, and each method's unbeaten runs with their errors and times. A run is beaten when another run on the same diagram is at least as accurate, comparing errors as printed to 3 significant digits, and more than 1.2× faster; the factor keeps timing noise from deciding a comparison, so two methods within it of each other both keep their runs. In the smallest-error list, ≈ marks an error within 1.2× of the one listed before it and < one further away.
+The benchmark suite is generated automatically via `DiffEqDevTools.autobenchmark`
+with `NonstiffDDE`, wrapping loaded `OrdinaryDiffEq` explicit Runge-Kutta solvers
+with `MethodOfSteps(; fpsolve = NLFunctional(; max_iter = 1000))`. `calck = true`
+is forwarded on `prob` because the `:endpoint` lane sets `save_everystep = false`,
+which otherwise leaves `DelayDiffEq`'s history ODE cache with `calck = false` and
+corrupts `DP5`'s dense history interpolation. `BS5` is excluded because it overshoots into `y₁(t - 20) < 0` at loose tolerance, triggering a `DomainError` in `y₁(t - 20)^(5/4)`.
 
 ```julia
-function wp_verdict(wp; estimate = wp.error_estimate, margin = 1.2)
-    fmt(x) = string(round(x; sigdigits = 3))
-    println("Summary computed from the $estimate errors and times above:")
-    if !all(w -> hasproperty(w.errors, estimate), wp.wps)
-        println("  No $estimate errors were recorded, so nothing is compared.")
-        return nothing
-    end
-    runs = map(wp.wps) do w
-        errors = getproperty(w.errors, estimate)
-        bad = [i for i in eachindex(w.times) if !(isfinite(errors[i]) && isfinite(w.times[i]))]
-        good = setdiff(eachindex(w.times), bad)
-        steps = w.dts === nothing ? ("abstol", w.abstols) : ("dt", w.dts)
-        (; name = w.name, errors = errors[good], times = w.times[good], bad = steps[2][bad], label = steps[1])
-    end
-    allunique(r.name for r in runs) ||
-        println("  Note: several setups share a legend name, so their lines below cannot be told apart.")
-    failed = [r for r in runs if !isempty(r.bad)]
-    println(
-        "  Runs without a finite error and time (failed, timed out or diverged): ",
-        isempty(failed) ? "none" :
-            join(("$(r.name) at $(r.label) $(join(fmt.(r.bad), ", "))" for r in failed), "; ")
-    )
-    ok = [r for r in runs if !isempty(r.errors)]
-    if length(ok) < 2
-        who = isempty(ok) ? "No method" : "Only $(only(ok).name)"
-        println("  $who produced a usable run, so nothing is compared.")
-        return nothing
-    end
-    best = sort!([(r.name, minimum(r.errors)) for r in ok]; by = last)
-    parts = String[]
-    for (i, (name, e)) in enumerate(best)
-        i > 1 && push!(parts, e <= margin * best[i - 1][2] ? "≈" : "<")
-        push!(parts, "$name ($(fmt(e)))")
-    end
-    println("  Smallest error reached, most accurate first: ", join(parts, " "))
-    points = [(e, t) for r in ok for (e, t) in zip(r.errors, r.times)]
-    shown(x) = round(x; sigdigits = 3)
-    beaten(e, t) = any(p -> shown(p[1]) <= shown(e) && margin * p[2] < t, points)
-    front = map(ok) do r
-        kept = sort!([(e, t) for (e, t) in zip(r.errors, r.times) if !beaten(e, t)]; by = first)
-        (; r.name, kept, n = length(r.errors))
-    end
-    sort!(front; by = f -> isempty(f.kept) ? Inf : first(f.kept[1]))
-    println(
-        "  Unbeaten runs by method, as error (time); a run is beaten when another run",
-        " is at least as accurate (as printed) and more than $(margin)x faster:"
-    )
-    for f in front
-        runs_of = "of $(f.n) usable $(f.n == 1 ? "run" : "runs")"
-        println(
-            "    $(f.name): ",
-            isempty(f.kept) ? "none $runs_of (every run is beaten)" :
-                "$(length(f.kept)) $runs_of: " * join(("$(fmt(e)) ($(fmt(t)) s)" for (e, t) in f.kept), ", ")
-        )
-    end
-    return nothing
+abstols = 1.0 ./ 10.0 .^ (4:11)
+reltols = 1.0 ./ 10.0 .^ (1:8)
+
+profile = NonstiffDDE(
+    coverage = :comprehensive,
+    outputs = (:endpoint, :dense),
+    fpsolve = NLFunctional(; max_iter = 1000),
+    exclude = [:bs5],
+    abstols = abstols,
+    reltols = reltols,
+    numruns = 10,
+    maxiters = Int(1e5),
+    timeout = 60.0,
+)
+report = autobenchmark(
+    prob, profile;
+    reference = sol,
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "WheldonKirkFinlay",
+    verbose = SciMLLogging.None(),
+)
+```
+
+## Endpoint Work-Precision
+
+```julia
+for view in plot_views(report; lanes = (:endpoint,))
+    display(plot(view))
 end
 ```
 
-## Low order RK methods
+## Dense Interpolation Work-Precision
 
-### High tolerances
-
-First we compare final errors of solutions with low order RK methods at high tolerances.
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
-
-setups = [Dict(:alg=>MethodOfSteps(BS3())),
-    Dict(:alg=>MethodOfSteps(Tsit5())),
-    Dict(:alg=>MethodOfSteps(RK4())),
-    Dict(:alg=>MethodOfSteps(DP5())),
-    Dict(:alg=>MethodOfSteps(OwrenZen3())),
-    Dict(:alg=>MethodOfSteps(OwrenZen4())),
-    Dict(:alg=>MethodOfSteps(OwrenZen5()))]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final)
-plot(wp)
-```
-
-```julia, wrap = false
-wp_verdict(wp)
-```
-
-Next we test interpolation errors:
+Continuous $L^2$ error tests each solver interpolant over the integration
+interval.
 
 ```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
-
-setups = [Dict(:alg=>MethodOfSteps(BS3())),
-    Dict(:alg=>MethodOfSteps(Tsit5())),
-    Dict(:alg=>MethodOfSteps(RK4())),
-    Dict(:alg=>MethodOfSteps(DP5())),
-    Dict(:alg=>MethodOfSteps(OwrenZen3())),
-    Dict(:alg=>MethodOfSteps(OwrenZen4())),
-    Dict(:alg=>MethodOfSteps(OwrenZen5()))]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2)
-plot(wp)
+for view in plot_views(report; lanes = (:dense_output,))
+    display(plot(view))
+end
 ```
 
-```julia, wrap = false
-wp_verdict(wp)
-```
+## Summary
 
-### Low tolerances
-
-We repeat our tests at low tolerances.
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (8:11)
-reltols = 1.0 ./ 10.0 .^ (5:8)
-
-setups = [Dict(:alg=>MethodOfSteps(BS3())),
-    Dict(:alg=>MethodOfSteps(Tsit5())),
-    Dict(:alg=>MethodOfSteps(RK4())),
-    Dict(:alg=>MethodOfSteps(DP5())),
-    Dict(:alg=>MethodOfSteps(OwrenZen3())),
-    Dict(:alg=>MethodOfSteps(OwrenZen4())),
-    Dict(:alg=>MethodOfSteps(OwrenZen5()))]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final)
-plot(wp)
-```
-
-```julia, wrap = false
-wp_verdict(wp)
-```
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (8:11)
-reltols = 1.0 ./ 10.0 .^ (5:8)
-
-setups = [Dict(:alg=>MethodOfSteps(BS3())),
-    Dict(:alg=>MethodOfSteps(Tsit5())),
-    Dict(:alg=>MethodOfSteps(RK4())),
-    Dict(:alg=>MethodOfSteps(DP5())),
-    Dict(:alg=>MethodOfSteps(OwrenZen3())),
-    Dict(:alg=>MethodOfSteps(OwrenZen4())),
-    Dict(:alg=>MethodOfSteps(OwrenZen5()))]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2)
-plot(wp)
-```
-
-```julia, wrap = false
-wp_verdict(wp)
-```
-
-## Lazy interpolants
-
-### High tolerances
-
-We compare the Verner methods, which use lazy interpolants, at high tolerances. As reference we include `OwrenZen4`.
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
-
-setups = [Dict(:alg=>MethodOfSteps(Vern6())),
-    Dict(:alg=>MethodOfSteps(Vern7())),
-    Dict(:alg=>MethodOfSteps(Vern8())),
-    Dict(:alg=>MethodOfSteps(Vern9())),
-    Dict(:alg=>MethodOfSteps(OwrenZen4()))]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final)
-plot(wp)
-```
-
-```julia, wrap = false
-wp_verdict(wp)
-```
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
-
-setups = [Dict(:alg=>MethodOfSteps(Vern6())),
-    Dict(:alg=>MethodOfSteps(Vern7())),
-    Dict(:alg=>MethodOfSteps(Vern8())),
-    Dict(:alg=>MethodOfSteps(Vern9())),
-    Dict(:alg=>MethodOfSteps(OwrenZen4()))]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2)
-plot(wp)
-```
-
-```julia, wrap = false
-wp_verdict(wp)
-```
-
-### Low tolerances
-
-We repeat these tests and compare the Verner methods also at low tolerances.
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (8:11)
-reltols = 1.0 ./ 10.0 .^ (5:8)
-
-setups = [Dict(:alg=>MethodOfSteps(Vern6())),
-    Dict(:alg=>MethodOfSteps(Vern7())),
-    Dict(:alg=>MethodOfSteps(Vern8())),
-    Dict(:alg=>MethodOfSteps(Vern9())),
-    Dict(:alg=>MethodOfSteps(OwrenZen4()))]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final)
-plot(wp)
-```
-
-```julia, wrap = false
-wp_verdict(wp)
-```
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (8:11)
-reltols = 1.0 ./ 10.0 .^ (5:8)
-
-setups = [Dict(:alg=>MethodOfSteps(Vern6())),
-    Dict(:alg=>MethodOfSteps(Vern7())),
-    Dict(:alg=>MethodOfSteps(Vern8())),
-    Dict(:alg=>MethodOfSteps(Vern9())),
-    Dict(:alg=>MethodOfSteps(OwrenZen4()))]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2)
-plot(wp)
-```
-
-```julia, wrap = false
-wp_verdict(wp)
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report; error_floor = 1e-13))
 ```
 
 ```julia, echo = false

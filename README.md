@@ -67,7 +67,7 @@ To cite the SciML Benchmarks, please cite the following:
  number = {1},
  pages = {},
  title = {DifferentialEquations.jl – A Performant and Feature-Rich Ecosystem for Solving Differential Equations in Julia},
- url = {https://app.dimensions.ai/details/publication/pub.1085583166 and http://openresearchsoftware.metajnl.com/articles/10.5334/jors.151/galley/245/download/},
+ url = {https://app.dimensions.ai/details/publication/pub.1085583166 and https://openresearchsoftware.metajnl.com/articles/10.5334/jors.151},
  volume = {5},
  year = {2017}
 }

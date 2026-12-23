@@ -78,26 +78,6 @@ singular SCCs and is unstable under Rosenbrock methods. DAE residual solvers
 (`IDA`, `DASKR`, `DASSL`) are omitted for the same singular mass-matrix structure
 on this problem. `rodas()` is too slow at low tolerances.
 
-## High Tolerances
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (5:8)
-reltols = 1.0 ./ 10.0 .^ (1:4);
-# Rosenbrock23 requires a diagonal mass matrix; this M is non-diagonal.
-setups = [Dict(:alg => Rodas4()),
-    Dict(:alg => FBDF()),
-    Dict(:alg => QNDF()),
-    Dict(:alg => NordsieckBDF()),
-    Dict(:alg => Rodas5P()),
-    Dict(:alg => radau()),
-    Dict(:alg => RadauIIA5()),
-]
-
-wp = WorkPrecisionSet(probs, abstols, reltols, setups;
-    save_everystep = false, appxsol = refs, maxiters = Int(1e5), numruns = 10)
-plot(wp)
-```
-
 RADAU prints `EXIT OF RADAU … MATRIX IS REPEATEDLY SINGULAR` during this
 sweep and the first timeseries sweep. The message comes from the loosest
 pair, abstol 1e-5 with reltol 1e-1. The chunk below shows where each Radau
@@ -119,79 +99,64 @@ iteration matrix is singular. That point is therefore missing from the
 `radau` curve in this diagram and in the first timeseries diagram. RadauIIA5
 completes the interval, and RADAU completes every tighter pair.
 
-```julia
-abstols = 1.0 ./ 10.0 .^ (6:8)
-reltols = 1.0 ./ 10.0 .^ (2:4);
-setups = [Dict(:alg => Rodas4()),
-    Dict(:alg => Rodas5P()),
-    Dict(:alg => FBDF()),
-    Dict(:alg => QNDF()),
-    Dict(:alg => NordsieckBDF()),
-]
-wp = WorkPrecisionSet(probs, abstols, reltols, setups;
-    save_everystep = false, appxsol = refs, maxiters = Int(1e5), numruns = 10)
-plot(wp)
-```
 
-### Timeseries Errors
+The benchmark suite is generated automatically via `DiffEqDevTools.autobenchmark`
+with the `DAE` profile on the singular mass-matrix formulation
+(`include_dae_residual = false`). `:rosenbrock23` is excluded because it requires
+a diagonal mass matrix, and `:rodas` is excluded because it is prohibitively
+slow at tight tolerances.
 
 ```julia
-abstols = 1.0 ./ 10.0 .^ (5:8)
-reltols = 1.0 ./ 10.0 .^ (1:4);
-setups = [Dict(:alg => Rodas4()),
-    Dict(:alg => FBDF()),
-    Dict(:alg => QNDF()),
-    Dict(:alg => NordsieckBDF()),
-    Dict(:alg => radau()),
-    Dict(:alg => RadauIIA5()),
-]
-wp = WorkPrecisionSet(probs, abstols, reltols, setups; error_estimate = :l2,
-    save_everystep = false, appxsol = refs, maxiters = Int(1e5), numruns = 10)
-plot(wp)
+abstols = 1.0 ./ 10.0 .^ (5:12)
+reltols = 1.0 ./ 10.0 .^ (1:8)
+
+profile = DAE(
+    coverage = :comprehensive,
+    outputs = (:endpoint, :dense),
+    external = :available,
+    include_mass_matrix = true,
+    include_dae_residual = false,
+    exclude = [:rosenbrock23, :rodas],
+    abstols = abstols,
+    reltols = reltols,
+    numruns = 10,
+    maxiters = Int(1e5),
+    timeout = 60.0,
+)
+report = autobenchmark(
+    mmprob, profile;
+    reference = mm_refsol,
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "TransistorAmplifier",
+    verbose = SciMLLogging.None(),
+)
 ```
+
+## Endpoint Work-Precision
 
 ```julia
-abstols = 1.0 ./ 10.0 .^ (6:8)
-reltols = 1.0 ./ 10.0 .^ (2:4);
-setups = [Dict(:alg => Rodas4()),
-    Dict(:alg => Rodas5P()),
-    Dict(:alg => FBDF()),
-    Dict(:alg => NordsieckBDF()),
-]
-wp = WorkPrecisionSet(probs, abstols, reltols, setups; error_estimate = :l2,
-    save_everystep = false, appxsol = refs, maxiters = Int(1e5), numruns = 10)
-plot(wp)
+for view in plot_views(report; lanes = (:endpoint,))
+    display(plot(view))
+end
 ```
 
-### Low Tolerances
+## Dense Interpolation Work-Precision
 
-This is the speed at lower tolerances, measuring what's good when accuracy is needed.
+Continuous $L^2$ error tests each solver interpolant over the integration
+interval.
 
 ```julia
-abstols = 1.0 ./ 10.0 .^ (7:12)
-reltols = 1.0 ./ 10.0 .^ (4:9)
-
-setups = [Dict(:alg => Rodas5P()),
-    Dict(:alg => Rodas4()),
-    Dict(:alg => FBDF()),
-    Dict(:alg => QNDF()),
-    Dict(:alg => NordsieckBDF()),
-    Dict(:alg => radau()),
-    Dict(:alg => RadauIIA5()),
-]
-
-wp = WorkPrecisionSet(probs, abstols, reltols, setups;
-    save_everystep = false, appxsol = refs, maxiters = Int(1e5), numruns = 10)
-plot(wp)
+for view in plot_views(report; lanes = (:dense_output,))
+    display(plot(view))
+end
 ```
 
-```julia
-wp = WorkPrecisionSet(probs, abstols, reltols, setups; error_estimate = :l2,
-    save_everystep = false, appxsol = refs, maxiters = Int(1e5), numruns = 10)
-plot(wp)
-```
+## Summary
 
-### Conclusion
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report; error_floor = 1e-13))
+```
 
 ```julia, echo = false
 using SciMLBenchmarks

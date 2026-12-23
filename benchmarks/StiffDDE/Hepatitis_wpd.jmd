@@ -25,71 +25,9 @@ solvers.
 Guglielmi, N. and Hairer, E. (2005). Users' Guide for the code RADAR5 - Version 2.1.
 
 ```julia
-using DelayDiffEq, DiffEqDevTools, Plots
+using DelayDiffEq, DiffEqDevTools, Plots, SciMLLogging
 using OrdinaryDiffEqRosenbrock, OrdinaryDiffEqSDIRK
 gr()
-```
-
-Each diagram is followed by a summary computed from its runs. It lists the tolerances at which a method produced no finite error and time (the solve failed, timed out or diverged), the smallest error each method reached, and each method's unbeaten runs with their errors and times. A run is beaten when another run on the same diagram is at least as accurate, comparing errors as printed to 3 significant digits, and more than 1.2× faster; the factor keeps timing noise from deciding a comparison, so two methods within it of each other both keep their runs. In the smallest-error list, ≈ marks an error within 1.2× of the one listed before it and < one further away.
-
-```julia
-function wp_verdict(wp; estimate = wp.error_estimate, margin = 1.2)
-    fmt(x) = string(round(x; sigdigits = 3))
-    println("Summary computed from the $estimate errors and times above:")
-    if !all(w -> hasproperty(w.errors, estimate), wp.wps)
-        println("  No $estimate errors were recorded, so nothing is compared.")
-        return nothing
-    end
-    runs = map(wp.wps) do w
-        errors = getproperty(w.errors, estimate)
-        bad = [i for i in eachindex(w.times) if !(isfinite(errors[i]) && isfinite(w.times[i]))]
-        good = setdiff(eachindex(w.times), bad)
-        steps = w.dts === nothing ? ("abstol", w.abstols) : ("dt", w.dts)
-        (; name = w.name, errors = errors[good], times = w.times[good], bad = steps[2][bad], label = steps[1])
-    end
-    allunique(r.name for r in runs) ||
-        println("  Note: several setups share a legend name, so their lines below cannot be told apart.")
-    failed = [r for r in runs if !isempty(r.bad)]
-    println(
-        "  Runs without a finite error and time (failed, timed out or diverged): ",
-        isempty(failed) ? "none" :
-            join(("$(r.name) at $(r.label) $(join(fmt.(r.bad), ", "))" for r in failed), "; ")
-    )
-    ok = [r for r in runs if !isempty(r.errors)]
-    if length(ok) < 2
-        who = isempty(ok) ? "No method" : "Only $(only(ok).name)"
-        println("  $who produced a usable run, so nothing is compared.")
-        return nothing
-    end
-    best = sort!([(r.name, minimum(r.errors)) for r in ok]; by = last)
-    parts = String[]
-    for (i, (name, e)) in enumerate(best)
-        i > 1 && push!(parts, e <= margin * best[i - 1][2] ? "≈" : "<")
-        push!(parts, "$name ($(fmt(e)))")
-    end
-    println("  Smallest error reached, most accurate first: ", join(parts, " "))
-    points = [(e, t) for r in ok for (e, t) in zip(r.errors, r.times)]
-    shown(x) = round(x; sigdigits = 3)
-    beaten(e, t) = any(p -> shown(p[1]) <= shown(e) && margin * p[2] < t, points)
-    front = map(ok) do r
-        kept = sort!([(e, t) for (e, t) in zip(r.errors, r.times) if !beaten(e, t)]; by = first)
-        (; r.name, kept, n = length(r.errors))
-    end
-    sort!(front; by = f -> isempty(f.kept) ? Inf : first(f.kept[1]))
-    println(
-        "  Unbeaten runs by method, as error (time); a run is beaten when another run",
-        " is at least as accurate (as printed) and more than $(margin)x faster:"
-    )
-    for f in front
-        runs_of = "of $(f.n) usable $(f.n == 1 ? "run" : "runs")"
-        println(
-            "    $(f.name): ",
-            isempty(f.kept) ? "none $runs_of (every run is beaten)" :
-                "$(length(f.kept)) $runs_of: " * join(("$(fmt(e)) ($(fmt(t)) s)" for (e, t) in f.kept), ", ")
-        )
-    end
-    return nothing
-end
 ```
 
 ## Problem Definition
@@ -163,7 +101,7 @@ function h_hepatitis(p, t; idxs::Union{Nothing, Int} = nothing)
 end
 
 prob = DDEProblem(f_hepatitis!, h_hepatitis, (0.0, 130.0), α;
-    constant_lags = [0.6, 2.0, 3.0])
+    constant_lags = [0.6, 2.0, 3.0], dt = 1e-6)
 ```
 
 ## Reference Solution
@@ -171,7 +109,6 @@ prob = DDEProblem(f_hepatitis!, h_hepatitis, (0.0, 130.0), α;
 ```julia
 sol = solve(prob, MethodOfSteps(Rodas5P());
     reltol = 1e-12, abstol = 1e-20, dt = 1e-6)
-test_sol = TestSolution(sol)
 plot(sol; title = "Hepatitis B Solution")
 ```
 
@@ -181,117 +118,57 @@ We also plot the first three components (virus dynamics) separately:
 plot(sol; idxs = [1, 2, 3], title = "Hepatitis B: Virus Dynamics")
 ```
 
-## High Tolerances
-
-### Rosenbrock methods
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
-
-setups = [Dict(:alg => MethodOfSteps(Rosenbrock23())),
-    Dict(:alg => MethodOfSteps(Rodas4())),
-    Dict(:alg => MethodOfSteps(Rodas5())),
-    Dict(:alg => MethodOfSteps(Rodas5P()))]
-names = ["Rosenbrock23", "Rodas4", "Rodas5", "Rodas5P"]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final,
-    dt = 1e-6)
-plot(wp; title = "Hepatitis B: Rosenbrock Methods (final error)")
-```
-
-```julia, wrap = false
-wp_verdict(wp)
-```
+The benchmark suite is generated automatically via `DiffEqDevTools.autobenchmark`
+with `StiffDDE`, wrapping loaded `OrdinaryDiffEq` Rosenbrock and SDIRK/ESDIRK
+solvers with `MethodOfSteps`.
 
 ```julia
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2,
-    dt = 1e-6)
-plot(wp; title = "Hepatitis B: Rosenbrock Methods (L2 error)")
+abstols = 1.0 ./ 10.0 .^ (4:11)
+reltols = 1.0 ./ 10.0 .^ (1:8)
+
+profile = StiffDDE(
+    coverage = :comprehensive,
+    outputs = (:endpoint, :dense),
+    include_explicit = false,
+    abstols = abstols,
+    reltols = reltols,
+    numruns = 10,
+    maxiters = Int(1e5),
+    timeout = 60.0,
+)
+report = autobenchmark(
+    prob, profile;
+    reference = sol,
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "Hepatitis",
+    verbose = SciMLLogging.None(),
+)
 ```
 
-```julia, wrap = false
-wp_verdict(wp)
-```
-
-### SDIRK methods
+## Endpoint Work-Precision
 
 ```julia
-setups = [Dict(:alg => MethodOfSteps(TRBDF2())),
-    Dict(:alg => MethodOfSteps(KenCarp4())),
-    Dict(:alg => MethodOfSteps(Kvaerno4()))]
-names = ["TRBDF2", "KenCarp4", "Kvaerno4"]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final,
-    dt = 1e-6)
-plot(wp; title = "Hepatitis B: SDIRK Methods (final error)")
+for view in plot_views(report; lanes = (:endpoint,))
+    display(plot(view))
+end
 ```
 
-```julia, wrap = false
-wp_verdict(wp)
-```
+## Dense Interpolation Work-Precision
+
+Continuous $L^2$ error tests each solver interpolant over the integration
+interval.
 
 ```julia
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2,
-    dt = 1e-6)
-plot(wp; title = "Hepatitis B: SDIRK Methods (L2 error)")
+for view in plot_views(report; lanes = (:dense_output,))
+    display(plot(view))
+end
 ```
 
-```julia, wrap = false
-wp_verdict(wp)
-```
+## Summary
 
-### All stiff methods comparison
-
-```julia
-setups = [Dict(:alg => MethodOfSteps(Rosenbrock23())),
-    Dict(:alg => MethodOfSteps(Rodas5P())),
-    Dict(:alg => MethodOfSteps(TRBDF2())),
-    Dict(:alg => MethodOfSteps(KenCarp4()))]
-names = ["Rosenbrock23", "Rodas5P", "TRBDF2", "KenCarp4"]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final,
-    dt = 1e-6)
-plot(wp; title = "Hepatitis B: All Stiff Methods (final error)")
-```
-
-```julia, wrap = false
-wp_verdict(wp)
-```
-
-## Low Tolerances
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (8:11)
-reltols = 1.0 ./ 10.0 .^ (5:8)
-
-setups = [Dict(:alg => MethodOfSteps(Rosenbrock23())),
-    Dict(:alg => MethodOfSteps(Rodas4())),
-    Dict(:alg => MethodOfSteps(Rodas5P())),
-    Dict(:alg => MethodOfSteps(TRBDF2())),
-    Dict(:alg => MethodOfSteps(KenCarp4()))]
-names = ["Rosenbrock23", "Rodas4", "Rodas5P", "TRBDF2", "KenCarp4"]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final,
-    dt = 1e-6)
-plot(wp; title = "Hepatitis B: Low Tolerances (final error)")
-```
-
-```julia, wrap = false
-wp_verdict(wp)
-```
-
-```julia
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2,
-    dt = 1e-6)
-plot(wp; title = "Hepatitis B: Low Tolerances (L2 error)")
-```
-
-```julia, wrap = false
-wp_verdict(wp)
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report; error_floor = 1e-11))
 ```
 
 ```julia, echo = false
