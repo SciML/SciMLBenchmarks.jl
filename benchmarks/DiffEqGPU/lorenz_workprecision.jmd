@@ -39,7 +39,10 @@ using PythonCall, Plots, Printf, LinearAlgebra, MuladdMacro
 CUDA.versioninfo()
 println("Julia ", VERSION, "; DiffEqGPU ", pkgversion(DiffEqGPU))
 const KERNEL = EnsembleGPUKernel(CUDA.CUDABackend(), 0.0)
-const METHODS = ("GPUTsit5 (PI)", "GPUTsit5 (I)", "GPUTsit5 (PI, vectorized_asolve)", "GRADSOLVE", "Diffrax")
+const METHODS = (
+    "GPUTsit5 (PI)", "GPUTsit5 (I)", "GPUTsit5 (PI, vectorized_asolve)",
+    "GPUTsit5 (PI, SoA)", "GPUTsit5 (I, SoA)", "GRADSOLVE", "Diffrax",
+)
 
 ENV["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 ENV["GRADSOLVE_CUDA_CACHE"] = joinpath(@__DIR__, ".gradsolve_cuda")
@@ -108,7 +111,7 @@ function julia_kernel_runner(rhos::Vector{T}, method, tol) where {T}
     alg = method == "GPUTsit5 (PI)" ? GPUTsit5() : GPUTsit5IController()
     call() = CUDA.@sync DiffEqGPU.vectorized_asolve(
         probs, prob, alg; dt = T(0.01), reltol = T(tol), abstol = T(tol / 1000),
-        save_everystep = false
+        save_everystep = false, save_start = false
     )
     function host()
         _, us = call()
@@ -129,9 +132,45 @@ function julia_lowlevel_runner(rhos::Vector{T}, tol) where {T}
         probs = CuArray([DiffEqGPU.make_prob_compatible(remake(prob; p = SVector(rho))) for rho in rhos])
         _, us = CUDA.@sync DiffEqGPU.vectorized_asolve(
             probs, prob, GPUTsit5(); dt = T(0.01), reltol = T(tol), abstol = T(tol / 1000),
-            save_everystep = false
+            save_everystep = false, save_start = false
         )
         states = endpoint_matrix(Array(us)[end, :])
+        @assert size(states) == (length(rhos), 3)
+        @assert eltype(states) === T
+        @assert all(isfinite, states)
+        return states
+    end
+end
+
+function julia_soa_kernel_runner(rhos::Vector{T}, method, tol) where {T}
+    prob = ODEProblem{false}(lorenz_wp, SVector{3, T}(1, 0, 0), (zero(T), one(T)), SVector(rhos[1]))
+    ps = CuArray(rhos)
+    alg = method == "GPUTsit5 (PI, SoA)" ? GPUTsit5() : GPUTsit5IController()
+    call() = CUDA.@sync DiffEqGPU.vectorized_asolve(
+        prob, alg; ps, dt = T(0.01), reltol = T(tol), abstol = T(tol / 1000),
+        save_everystep = false, save_start = false
+    )
+    function host()
+        _, us = call()
+        states = Array(us)
+        @assert size(states) == (length(rhos), 3)
+        @assert eltype(states) === T
+        @assert all(isfinite, states)
+        return states
+    end
+    return call, host
+end
+
+function julia_soa_runner(rhos::Vector{T}, method, tol) where {T}
+    prob = ODEProblem{false}(lorenz_wp, SVector{3, T}(1, 0, 0), (zero(T), one(T)), SVector(rhos[1]))
+    alg = method == "GPUTsit5 (PI, SoA)" ? GPUTsit5() : GPUTsit5IController()
+    return function ()
+        ps = CuArray(rhos)
+        _, us = CUDA.@sync DiffEqGPU.vectorized_asolve(
+            prob, alg; ps, dt = T(0.01), reltol = T(tol), abstol = T(tol / 1000),
+            save_everystep = false, save_start = false
+        )
+        states = Array(us)
         @assert size(states) == (length(rhos), 3)
         @assert eltype(states) === T
         @assert all(isfinite, states)
@@ -145,6 +184,11 @@ function measurement(rhos::Vector{T}, method, tol, indices, refs; kernel = false
         @assert !kernel "the low-level host-to-host arm is not a kernel-only method"
         run = julia_lowlevel_runner(rhos, tol)
         seconds = measure_julia(run)
+        states = run()
+    elseif method in ("GPUTsit5 (PI, SoA)", "GPUTsit5 (I, SoA)")
+        call, run = kernel ? julia_soa_kernel_runner(rhos, method, tol) :
+            (r -> (r, r))(julia_soa_runner(rhos, method, tol))
+        seconds = measure_julia(call)
         states = run()
     elseif method in ("GPUTsit5 (PI)", "GPUTsit5 (I)")
         call, run = kernel ? julia_kernel_runner(rhos, method, tol) :
@@ -233,7 +277,7 @@ not only at the paper's nominal `reltol=1e-6`.
 
 ```julia
 kernel_n = 2^20
-kernel_methods = ("GPUTsit5 (PI)", "GPUTsit5 (I)", "GRADSOLVE")
+kernel_methods = ("GPUTsit5 (PI)", "GPUTsit5 (I)", "GPUTsit5 (PI, SoA)", "GPUTsit5 (I, SoA)", "GRADSOLVE")
 kernel_wp = NamedTuple[]
 for T in (Float32, Float64)
     rhos = collect(range(zero(T), T(21); length = kernel_n))
@@ -249,8 +293,11 @@ end
 
 for T in ("Float32", "Float64")
     at_paper = filter(r -> r.precision == T && r.tol == 1.0e-6, kernel_wp)
-    pi_row, gs = (only(filter(r -> r.method == m, at_paper)) for m in ("GPUTsit5 (PI)", "GRADSOLVE"))
-    @printf("%s at reltol=1e-6: GRADSOLVE/GPUTsit5 (PI) time ratio %.2f, error ratio %.2f\n", T, gs.seconds / pi_row.seconds, gs.error / pi_row.error)
+    gs = only(filter(r -> r.method == "GRADSOLVE", at_paper))
+    for m in ("GPUTsit5 (PI)", "GPUTsit5 (PI, SoA)", "GPUTsit5 (I, SoA)")
+        row = only(filter(r -> r.method == m, at_paper))
+        @printf("%s at reltol=1e-6: GRADSOLVE/%s time ratio %.2f, error ratio %.2f\n", T, m, gs.seconds / row.seconds, gs.error / row.error)
+    end
 end
 ```
 
@@ -336,7 +383,7 @@ let T = Float64, n = 2^21, tol = 1.0e-7
     t_upload = minimum(@elapsed(CUDA.@sync(CuArray(cpu_probs))) for _ in 1:5)
     asolve() = DiffEqGPU.vectorized_asolve(
         probs, prob, GPUTsit5(); dt = T(0.01), reltol = T(tol), abstol = T(tol / 1000),
-        save_everystep = false
+        save_everystep = false, save_start = false
     )
     _, us = CUDA.@sync asolve()
     t_solve = minimum(@elapsed(CUDA.@sync asolve()) for _ in 1:5)
@@ -344,12 +391,29 @@ let T = Float64, n = 2^21, tol = 1.0e-7
     download()
     t_download = minimum(@elapsed(download()) for _ in 1:5)
     t_highlevel = measure_julia(julia_runner(rhos, "GPUTsit5 (PI)", tol))
+    ps_soa = CuArray(rhos)
+    t_soa_upload = minimum(@elapsed(CUDA.@sync(CuArray(rhos))) for _ in 1:5)
+    asolve_soa() = DiffEqGPU.vectorized_asolve(
+        prob, GPUTsit5(); ps = ps_soa, dt = T(0.01), reltol = T(tol), abstol = T(tol / 1000),
+        save_everystep = false, save_start = false
+    )
+    _, us_soa = CUDA.@sync asolve_soa()
+    t_soa_solve = minimum(@elapsed(CUDA.@sync asolve_soa()) for _ in 1:5)
+    Array(us_soa)
+    t_soa_download = minimum(@elapsed(Array(us_soa)) for _ in 1:5)
+    t_soa_pi_h2h = measure_julia(julia_soa_runner(rhos, "GPUTsit5 (PI, SoA)", tol))
+    t_soa_i_h2h = measure_julia(julia_soa_runner(rhos, "GPUTsit5 (I, SoA)", tol))
     @printf("N = 2^21, Float64, reltol = 1e-7 stage times (min of 5):\n")
     @printf("  CPU problem construction      %.3f ms\n", 1000t_construct)
     @printf("  CuArray upload                %.3f ms\n", 1000t_upload)
     @printf("  vectorized_asolve (synced)    %.3f ms\n", 1000t_solve)
     @printf("  endpoint download + matrix    %.3f ms\n", 1000t_download)
     @printf("  high-level solve total        %.3f ms\n", 1000t_highlevel)
+    @printf("  SoA ps CuArray upload         %.3f ms\n", 1000t_soa_upload)
+    @printf("  SoA vectorized_asolve (PI)    %.3f ms\n", 1000t_soa_solve)
+    @printf("  SoA endpoint download         %.3f ms\n", 1000t_soa_download)
+    @printf("  SoA host-to-host total (PI)   %.3f ms\n", 1000t_soa_pi_h2h)
+    @printf("  SoA host-to-host total (I)    %.3f ms\n", 1000t_soa_i_h2h)
 end
 ```
 
