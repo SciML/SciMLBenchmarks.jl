@@ -77,6 +77,44 @@ end
 p
 ```
 
+## Declarative Work-Precision & Cache Reuse
+
+The section below uses `SciMLBenchmarkTools.autobenchmark` with `DenseLinearSolve`
+to discover loaded dense direct solvers via `SciMLBase.alg_spec`, report both
+fresh-factorization (`:factorize`) and cached re-solve (`:resolve`) performance
+at `N = 500`, and rank methods by Pareto frontier.
+
+```julia
+using SciMLBenchmarkTools
+
+rng_wp = MersenneTwister(123)
+A_dense = rand(rng_wp, 500, 500)
+b_dense = rand(rng_wp, 500)
+prob_dense = LinearProblem(A_dense, b_dense)
+
+dense_profile = DenseLinearSolve(
+    coverage = :comprehensive,
+    outputs = (:factorize, :resolve),
+    include_cache_reuse = true,
+    exclude = mkl_works ? Symbol[] : [:mkl_lu],
+    numruns = 20,
+    timeout = 30.0,
+)
+dense_report = autobenchmark(
+    prob_dense, dense_profile;
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "DenseLU500",
+)
+for view in plot_views(dense_report; lanes = (:factorize, :resolve))
+    display(plot(view))
+end
+```
+
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(dense_report))
+```
+
 ## Appendix
 
 ```julia, echo = false

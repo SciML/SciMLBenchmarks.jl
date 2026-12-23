@@ -243,6 +243,45 @@ Matrices here are diagonally dominant FD discretizations —
 well-conditioned, no pivoting stress; conclusions transfer to problems of similar
 structure, not to arbitrary sparse matrices.
 
+## Declarative Work-Precision & Cache Reuse
+
+The section below uses `SciMLBenchmarkTools.autobenchmark` with `SparseLinearSolve`
+to discover loaded sparse direct solvers via `SciMLBase.alg_spec` on a
+representative 2D finite-difference matrix (`N = 10_000`), reporting both
+fresh-factorization (`:factorize`) and cached re-solve (`:resolve`) lanes with
+Pareto ranking. `:paru` is excluded for the GC-accounting reason documented above.
+
+```julia
+using SciMLBenchmarkTools
+
+rng_wp = MersenneTwister(123)
+A_sparse = fdmatrix(10_000; dim = 2)
+b_sparse = rand(rng_wp, size(A_sparse, 1))
+prob_sparse = LinearProblem(A_sparse, b_sparse)
+
+sparse_profile = SparseLinearSolve(
+    coverage = :comprehensive,
+    outputs = (:factorize, :resolve),
+    include_cache_reuse = true,
+    exclude = [:paru],
+    numruns = 10,
+    timeout = 60.0,
+)
+sparse_report = autobenchmark(
+    prob_sparse, sparse_profile;
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "SparseFD2D",
+)
+for view in plot_views(sparse_report; lanes = (:factorize, :resolve))
+    display(plot(view))
+end
+```
+
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(sparse_report))
+```
+
 ## Appendix
 
 ```julia, echo = false
