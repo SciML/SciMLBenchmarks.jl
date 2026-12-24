@@ -111,10 +111,10 @@ try
             rows = warmup_solvers(["LBFGS"]; problem = "ROSENBR", hard_timeout = true)
             @test nrow(rows) == 1 && only(rows.status) == "OK"
             @test solver_warmed_here("LBFGS")
-            rows = warmup_solvers(["NLopt-SLSQP"]; hard_timeout = true)
+            rows = warmup_solvers(["NLopt LD_SLSQP"]; hard_timeout = true)
             @test rows.status == ["SKIPPED"]
-            @test !solver_warmed_here("NLopt-SLSQP")
-            @test nrow(warmup_solvers(["NLopt-SLSQP"]; hard_timeout = true)) == 0
+            @test !solver_warmed_here("NLopt LD_SLSQP")
+            @test nrow(warmup_solvers(["NLopt LD_SLSQP"]; hard_timeout = true)) == 0
             @test BENCHMARK_WORKER[] == worker
         end
 

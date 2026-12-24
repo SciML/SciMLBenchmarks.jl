@@ -1,4 +1,5 @@
 using Distributed
+using Serialization
 using LinearAlgebra
 using Printf
 using Logging
@@ -12,8 +13,10 @@ using Optimization
 using NLPModels
 using OptimizationNLPModels
 using OptimizationOptimJL
+using OptimizationIpopt
+using OptimizationLBFGSB
 using OptimizationOptimJL: LBFGS, ConjugateGradient, NelderMead, SimulatedAnnealing,
-    ParticleSwarm, BFGS, Newton, NewtonTrustRegion
+    ParticleSwarm, BFGS, Newton, NewtonTrustRegion, IPNewton
 using OptimizationOptimisers: Optimisers
 using OptimizationMOI
 using OptimizationMOI: MOI
@@ -22,8 +25,11 @@ using OptimizationNLopt
 using OptimizationNLopt: NLopt
 using OptimizationMadNLP
 using MadNLP
+using OptimizationPRIMA
+using OptimizationPolyalgorithms
+using SciMLBenchmarkTools
 
-const MAX_PROBLEMS_PER_CATEGORY = 50
+const MAX_PROBLEMS_PER_CATEGORY = 30
 # Size cap rationale: OptimizationNLPModels uses CUTEst's analytic derivatives, so larger
 # problems are numerically feasible, but every page runs up to MAX_PROBLEMS_PER_CATEGORY
 # problems x solvers with a SOLVE_TIMEOUT_SECONDS budget each, and the derivative-free
@@ -37,7 +43,7 @@ const MAX_NCON = 1_000
 # the last edge + 1 up to max_var.
 const NVAR_BUCKET_EDGES = [10, 100]
 const SOLVE_MAXITERS = 1_000
-const SOLVE_TIMEOUT_SECONDS = 90.0
+const SOLVE_TIMEOUT_SECONDS = 60.0
 # Extra wall-clock budget beyond the per-pass `maxtime` caps. The hard deadline
 # is `2 * maxtime + HARD_TIMEOUT_GRACE_SECONDS` so a legitimate two-pass solve
 # (first + clean) that stays within each cooperative `maxtime` is not killed,
@@ -51,6 +57,7 @@ const MIN_COMPLETED_FRACTION = 0.8
 
 # Tiny problems used to trigger JIT compilation before the first measured solve.
 const WARMUP_UNCONSTRAINED_PROBLEM = "ROSENBR"
+const WARMUP_BOX_BOUNDED_PROBLEM = "AIRCRFTB"
 const WARMUP_CONSTRAINED_PROBLEM = "HS35"
 
 const SUCCESS_RETCODES = Set(["Success", "Terminated", "FirstOrderOptimal"])
@@ -68,116 +75,225 @@ const GAP_TOL = 1.0e-6
 # MAX_NVAR / MAX_NCON are excluded by the size filter and do not belong here.
 const KNOWN_BAD_PROBLEMS = Dict{String, String}()
 
-const UNCONSTRAINED_SOLVERS = [
-    "LBFGS",
-    "BFGS",
-    "NLopt_LD_LBFGS",
-    "ConjugateGradient",
-    "Newton",
-    "NewtonTrustRegion",
-    "NelderMead",
-    "NLopt_LN_BOBYQA",
-    "SimulatedAnnealing",
-    "ParticleSwarm",
-    "Adam",
-]
-const CONSTRAINED_SOLVERS = ["Ipopt", "MadNLP", "NLopt-SLSQP", "NLopt-AUGLAG-LBFGS"]
-const NLOPT_SOLVERS = Set(["NLopt-SLSQP", "NLopt-AUGLAG-LBFGS"])
 const NLOPT_RELTOL = 1.0e-8
 
 # Global heuristics run until `maxiters` and Optimisers.jl rules run for exactly
 # `maxiters` gradient steps; neither reports convergence through the return code, so
 # their rows are summarized separately from the local convergence-based solvers.
-const SOLVER_CLASSES = Dict(
-    "LBFGS" => "quasi-Newton",
-    "BFGS" => "quasi-Newton",
-    "NLopt_LD_LBFGS" => "quasi-Newton",
-    "ConjugateGradient" => "conjugate gradient",
-    "Newton" => "Newton",
-    "NewtonTrustRegion" => "Newton",
-    "NelderMead" => "derivative-free",
-    "NLopt_LN_BOBYQA" => "derivative-free",
-    "SimulatedAnnealing" => "global heuristic",
-    "ParticleSwarm" => "global heuristic",
-    "Adam" => "first-order (fixed budget)",
-    "Ipopt" => "interior point",
-    "MadNLP" => "interior point",
-    "NLopt-SLSQP" => "sequential quadratic",
-    "NLopt-AUGLAG-LBFGS" => "augmented Lagrangian",
-)
 const BUDGET_LIMITED_CLASSES = Set(["global heuristic", "first-order (fixed budget)"])
 
-solver_class(name) = get(SOLVER_CLASSES, name) do
-    error("Unknown optimizer class: $name")
+const FAMILY_CLASSES = Dict(
+    :quasi_newton => "quasi-Newton",
+    :conjugate_gradient => "conjugate gradient",
+    :newton => "Newton",
+    :simplex => "derivative-free",
+    :trust_region => "derivative-free",
+    :interior_point => "interior point",
+    :sqp => "sequential quadratic",
+    :augmented_lagrangian => "augmented Lagrangian",
+    :polyalgorithm => "polyalgorithm",
+    :first_order_optimization => "first-order (fixed budget)",
+    :swarm => "global heuristic",
+    :metaheuristic => "global heuristic",
+    :global_search => "global heuristic",
+    :evolutionary => "global heuristic",
+)
+
+# Catalog specs loaded from SciMLBenchmarkTools.default_catalog() (no SIF decode needed).
+const CATALOG_SPECS = Dict{String, SciMLBenchmarkTools.AlgorithmSpec}(
+    spec.name => spec
+        for spec in SciMLBenchmarkTools.catalog_specs(
+            SciMLBenchmarkTools.default_catalog(); domain = :optimization,
+        )
+)
+# Per-solver setups materialized via benchmark_plan(prob, LocalOptimization(...)).
+const CATALOG_SETUPS = Dict{String, Dict{Symbol, Any}}()
+
+function solver_spec(name)
+    return get(CATALOG_SPECS, name) do
+        error("Unknown optimizer in SciMLBenchmarkTools catalog: $name")
+    end
+end
+
+function solver_class(name)
+    spec = solver_spec(name)
+    if Bool(get(spec.extra, :global_opt, false))
+        return "global heuristic"
+    elseif Bool(get(spec.extra, :fixed_budget, false))
+        return "first-order (fixed budget)"
+    elseif :newton in spec.families
+        # Check :newton before :trust_region so NewtonTrustRegion stays in the Newton class.
+        return "Newton"
+    elseif Bool(get(spec.extra, :derivative_free, false))
+        return "derivative-free"
+    end
+    for fam in spec.families
+        haskey(FAMILY_CLASSES, fam) && return FAMILY_CLASSES[fam]
+    end
+    return string(first(spec.families))
 end
 
 convergence_based(class) = !(class in BUDGET_LIMITED_CLASSES)
 
-function optimizer_from_name(name)
-    if name == "LBFGS"
-        return LBFGS()
-    elseif name == "BFGS"
-        return BFGS()
-    elseif name == "NLopt_LD_LBFGS"
-        return NLopt.LD_LBFGS()
-    elseif name == "ConjugateGradient"
-        return ConjugateGradient()
-    elseif name == "Newton"
-        return Newton()
-    elseif name == "NewtonTrustRegion"
-        return NewtonTrustRegion()
-    elseif name == "NelderMead"
-        return NelderMead()
-    elseif name == "NLopt_LN_BOBYQA"
-        return NLopt.LN_BOBYQA()
-    elseif name == "SimulatedAnnealing"
-        return SimulatedAnnealing()
-    elseif name == "ParticleSwarm"
-        return ParticleSwarm()
-    elseif name == "Adam"
-        return Optimisers.Adam()
-    elseif name == "Ipopt"
-        return MOI.OptimizerWithAttributes(
-            Ipopt.Optimizer,
-            "max_iter" => SOLVE_MAXITERS,
-            "max_wall_time" => SOLVE_TIMEOUT_SECONDS,
-            "hessian_approximation" => "limited-memory",
-            "tol" => 1.0e-6,
-            "print_level" => 0,
+has_finite_bounds(meta) = any(isfinite, meta.lvar) || any(isfinite, meta.uvar)
+
+# Populate CATALOG_SETUPS from a real CUTEst problem using SciMLBenchmarkTools.benchmark_plan.
+function discover_solvers(
+        ref_problem;
+        coverage = :recommended,
+        include_derivative_free = true,
+        include_global = false,
+        include_stochastic = false,
+        include_fixed_budget = false,
+        exclude = Symbol[],
+        print_summary = true,
+    )
+    nlp = CUTEstModel(ref_problem)
+    try
+        prob = OptimizationNLPModels.OptimizationProblem(nlp)
+        profile = LocalOptimization(
+            coverage = coverage,
+            include_derivative_free = include_derivative_free,
+            include_global = include_global,
+            include_stochastic = include_stochastic,
+            include_fixed_budget = include_fixed_budget,
+            maxiters = SOLVE_MAXITERS,
+            exclude = exclude,
         )
-    elseif name == "MadNLP"
+        plan = SciMLBenchmarkTools.benchmark_plan(prob, profile; env = @__MODULE__)
+        setups = only(plan.lanes).setups
+        names = String[]
+        for setup in setups
+            name = String(setup[:name])
+            CATALOG_SETUPS[name] = setup
+            skip = solver_category_skip_reason(name, nlp.meta)
+            if skip !== nothing
+                print_summary && println("  [harness skip] $name: $skip")
+                continue
+            end
+            push!(names, name)
+        end
+        if print_summary
+            local_names = filter(n -> convergence_based(solver_class(n)), names)
+            budget_names = filter(n -> !convergence_based(solver_class(n)), names)
+            println("Catalog discovery on $ref_problem (coverage=$coverage):")
+            println("  Local convergence-based ($(length(local_names))): ", join(local_names, ", "))
+            if !isempty(budget_names)
+                println("  Budget-limited / global ($(length(budget_names))): ", join(budget_names, ", "))
+            end
+            excluded = filter(d -> !d.included, plan.dispositions)
+            if !isempty(excluded)
+                println("  Excluded by SciMLBenchmarkTools ($(length(excluded))):")
+                for d in excluded
+                    println("    - $(d.name): $(d.reason)")
+                end
+            end
+        end
+        return names
+    finally
+        finalize(nlp)
+    end
+end
+
+# Build a pure-Julia probe OptimizationProblem matching the solver's capability needs
+# so lazy catalog materialization on workers never opens a second CUTEstModel (CUTEst
+# permits only one live model per process).
+function _synthetic_probe_problem(spec)
+    f(u, p) = sum(abs2, u)
+    grad(G, u, p) = (G .= 2 .* u)
+    hess(H, u, p) = (H .= [2.0 0.0; 0.0 2.0])
+    needs_cons = :constrained_only in spec.tags ||
+        spec.id in (:nlopt_ld_slsqp, :nlopt_auglag_lbfgs, :prima_cobyla, :prima_lincoa)
+    needs_bounds = needs_cons ||
+        spec.id in (:nlopt_gn_crs2_lm, :nlopt_gn_direct, :nlopt_gn_esch, :optim_samin)
+    if needs_cons
+        cons(res, u, p) = (res[1] = u[1] + u[2])
+        optf = OptimizationFunction(f; grad, hess, cons)
+        return OptimizationProblem(
+            optf, zeros(2); lb = -ones(2), ub = ones(2), lcons = [-1.0], ucons = [1.0],
+        )
+    elseif needs_bounds
+        optf = OptimizationFunction(f; grad, hess)
+        return OptimizationProblem(optf, zeros(2); lb = -ones(2), ub = ones(2))
+    else
+        optf = OptimizationFunction(f; grad, hess)
+        return OptimizationProblem(optf, zeros(2))
+    end
+end
+
+function ensure_catalog_setup!(name)
+    haskey(CATALOG_SETUPS, name) && return CATALOG_SETUPS[name]
+    spec = solver_spec(name)
+    prob = _synthetic_probe_problem(spec)
+    profile = LocalOptimization(
+        coverage = :comprehensive,
+        include_derivative_free = true,
+        include_global = true,
+        include_stochastic = true,
+        include_fixed_budget = true,
+        maxiters = SOLVE_MAXITERS,
+    )
+    plan = SciMLBenchmarkTools.benchmark_plan(prob, profile; env = @__MODULE__)
+    for setup in only(plan.lanes).setups
+        CATALOG_SETUPS[String(setup[:name])] = setup
+    end
+    return get(CATALOG_SETUPS, name) do
+        error("Solver $name was not produced by benchmark_plan on synthetic probe problem")
+    end
+end
+
+function configure_optimizer(name, alg; maxtime = SOLVE_TIMEOUT_SECONDS)
+    spec = solver_spec(name)
+    if spec.id == :ipopt
+        # OptimizationNLPModels supplies objective gradient/Hessian and constraint
+        # values/Jacobian, not constraint Hessians, so use limited-memory Hessians.
+        return OptimizationIpopt.IpoptOptimizer(
+            hessian_approximation = "limited-memory",
+            acceptable_tol = 1.0e-6,
+            additional_options = Dict{String, Any}(
+                "max_iter" => SOLVE_MAXITERS,
+                "max_wall_time" => maxtime,
+                "tol" => 1.0e-6,
+                "print_level" => 0,
+                "sb" => "yes",
+            ),
+        )
+    elseif spec.id == :madnlp
         # CompactLBFGS matches Ipopt's limited-memory Hessian path and avoids
-        # ExactHessian, which requires a Lagrangian Hessian OptimizationNLPModels
-        # does not currently expose.
-        return MadNLPOptimizer(
+        # ExactHessian, which requires Lagrangian Hessians not exposed here.
+        return OptimizationMadNLP.MadNLPOptimizer(
             hessian_approximation = MadNLP.CompactLBFGS,
             acceptable_tol = 1.0e-6,
             additional_options = Dict{Symbol, Any}(
                 :print_level => MadNLP.ERROR,
+                :max_iter => SOLVE_MAXITERS,
+                :max_wall_time => maxtime,
             ),
         )
-    elseif name == "NLopt-SLSQP"
-        return NLopt.LD_SLSQP()
-    elseif name == "NLopt-AUGLAG-LBFGS"
-        return NLopt.AUGLAG()
-    else
-        error("Unknown optimizer: $name")
     end
+    return alg
 end
 
-# NLopt has no default stopping tolerance, so without `reltol` every NLopt run ends in
-# `MaxIters`; AUGLAG additionally requires a local optimizer.
+function optimizer_from_name(name; maxtime = SOLVE_TIMEOUT_SECONDS)
+    setup = ensure_catalog_setup!(name)
+    return configure_optimizer(name, setup[:alg]; maxtime)
+end
+
+# Extract solver-specific kwargs (e.g., NLopt `reltol`, `local_method`) from the
+# SciMLBenchmarkTools catalog setup.
 function solve_kwargs_from_name(name)
-    if name == "NLopt-SLSQP"
-        return (; reltol = NLOPT_RELTOL)
-    elseif name == "NLopt-AUGLAG-LBFGS"
-        return (;
-            reltol = NLOPT_RELTOL, local_method = NLopt.LD_LBFGS(),
-            local_maxiters = SOLVE_MAXITERS,
-        )
-    else
-        return (;)
+    spec = solver_spec(name)
+    setup = ensure_catalog_setup!(name)
+    if spec.provider == :nlopt
+        kw = Pair{Symbol, Any}[]
+        haskey(setup, :reltol) && push!(kw, :reltol => setup[:reltol])
+        if haskey(setup, :local_method)
+            push!(kw, :local_method => setup[:local_method])
+            push!(kw, :local_maxiters => SOLVE_MAXITERS)
+        end
+        return (; kw...)
     end
+    return (;)
 end
 
 # OptimizationNLopt hands constraints to NLopt as `cons(x) <= 0` (inequalities) and
@@ -192,16 +308,45 @@ function nlopt_constraint_form_ok(meta)
     return true
 end
 
+# Category-level skips used during catalog discovery (independent of one problem's
+# specific constraint-bound sign convention or equality count).
+function solver_category_skip_reason(solver_name, meta)
+    spec = solver_spec(solver_name)
+    # Global NLopt methods require finite box bounds.
+    if spec.id in (:nlopt_gn_crs2_lm, :nlopt_gn_direct, :nlopt_gn_esch) &&
+            (!all(isfinite, meta.lvar) || !all(isfinite, meta.uvar))
+        return "global NLopt solver requires finite box bounds"
+    end
+    # OptimizationLBFGSB v1.6.1 reports allowsconstraints = true but ignores lcons/ucons.
+    if spec.id == :lbfgsb && meta.ncon > 0
+        return "LBFGSB supports box bounds only and ignores general constraints"
+    end
+    # OptimizationNLPModels does not supply constraint Hessians (cons_h), which IPNewton
+    # and OptimizationPRIMA's linear/nonlinear constraint detection call when ncon > 0.
+    if spec.id in (:optim_ipnewton, :prima_cobyla, :prima_lincoa) && meta.ncon > 0
+        return "requires constraint Hessians (cons_h) not supplied by OptimizationNLPModels"
+    end
+    # Optim.Fminbox rejects Newton/trust-region inner optimizers on box-bounded problems.
+    if spec.id in (:optim_newton, :optim_newton_trust_region, :optim_krylov_trust_region) &&
+            has_finite_bounds(meta)
+        return "Optim.Fminbox does not support Newton or trust-region inner optimizers"
+    end
+    return nothing
+end
+
 # Returns `nothing` when `solver_name` can be applied to a problem with metadata `meta`,
 # otherwise a short reason recorded alongside the `SKIPPED` status.
 function solver_skip_reason(solver_name, meta)
-    if solver_name in NLOPT_SOLVERS && !nlopt_constraint_form_ok(meta)
+    cat_reason = solver_category_skip_reason(solver_name, meta)
+    cat_reason !== nothing && return cat_reason
+    spec = solver_spec(solver_name)
+    if meta.ncon > 0 && spec.provider == :nlopt && !nlopt_constraint_form_ok(meta)
         return "constraint bounds are not of the cons(x) <= 0 / cons(x) == 0 form " *
             "that OptimizationNLopt passes to NLopt"
     end
     # SLSQP's least-squares subproblem needs at most nvar equality constraints; NLopt
     # otherwise returns INVALID_ARGS before iterating.
-    if solver_name == "NLopt-SLSQP" && count(meta.lcon .== meta.ucon) > meta.nvar
+    if spec.id == :nlopt_ld_slsqp && count(meta.lcon .== meta.ucon) > meta.nvar
         return "SLSQP supports at most nvar equality constraints"
     end
     return nothing
@@ -336,8 +481,14 @@ compile_ns(t) = t isa Tuple ? first(t) : t
 compile_seconds_since(before) = (compile_ns(Base.cumulative_compile_time_ns()) - compile_ns(before)) / 1.0e9
 
 function solve_once(prob, solver_name; maxtime = SOLVE_TIMEOUT_SECONDS)
+    spec = solver_spec(solver_name)
+    alg = optimizer_from_name(solver_name; maxtime)
+    if spec.provider == :prima
+        # OptimizationPRIMA rejects maxtime, abstol, and reltol; hard worker timeout applies.
+        return solve(prob, alg; maxiters = SOLVE_MAXITERS)
+    end
     return solve(
-        prob, optimizer_from_name(solver_name);
+        prob, alg;
         maxiters = SOLVE_MAXITERS,
         maxtime = maxtime,
         solve_kwargs_from_name(solver_name)...,
@@ -563,9 +714,16 @@ function run_single_solve(problem_name, solver_name; maxtime = SOLVE_TIMEOUT_SEC
     end
 end
 
-warmup_problem_for(solver_name) =
-    solver_name in CONSTRAINED_SOLVERS ? WARMUP_CONSTRAINED_PROBLEM :
-    WARMUP_UNCONSTRAINED_PROBLEM
+function warmup_problem_for(solver_name)
+    spec = solver_spec(solver_name)
+    if :constrained_only in spec.tags ||
+            spec.id in (:nlopt_ld_slsqp, :nlopt_auglag_lbfgs, :prima_cobyla, :prima_lincoa)
+        return WARMUP_CONSTRAINED_PROBLEM
+    elseif spec.id in (:nlopt_gn_crs2_lm, :nlopt_gn_direct, :nlopt_gn_esch, :optim_samin)
+        return WARMUP_BOX_BOUNDED_PROBLEM
+    end
+    return WARMUP_UNCONSTRAINED_PROBLEM
+end
 
 # Run one throwaway solve per solver on a tiny problem so that JIT compilation of the
 # solver / NLPModels / MOI code paths is not attributed to whichever problem comes first
@@ -618,7 +776,7 @@ function warmup_solvers(
         elseif row.status == "OK"
             WARMED_ON_WORKER[] = -1
             push!(WARMED_SOLVERS, solver_name)
-        elseif row.status in ("SKIPPED", "TIMEOUT") || row.retcode == "WORKER_FAILED"
+        elseif row.status in ("SKIPPED", "TIMEOUT", "FAILED")
             push!(WARMUP_FAILED_SOLVERS, solver_name)
         end
     end
@@ -851,9 +1009,161 @@ function synthetic_solve_row(
     )
 end
 
+const PRIMA_WORKER_PROC = Ref{Union{Nothing, Base.Process}}(nothing)
+const PRIMA_WORKER_IN = Ref{Union{Nothing, IO}}(nothing)
+const PRIMA_WORKER_OUT = Ref{Union{Nothing, IO}}(nothing)
+const PRIMA_WORKER_PGID = Ref{Int}(0)
+const PRIMA_WORKER_WATCHDOG = Ref{Union{Nothing, IO}}(nothing)
+
+const PRIMA_WORKER_SCRIPT = raw"""
+using Serialization
+using CUTEst
+using LinearAlgebra
+BLAS.set_num_threads(parse(Int, ARGS[2]))
+pid = getpid()
+if ccall(:getpgrp, Cint, ()) != pid
+    rc = ccall(:setpgid, Cint, (Cint, Cint), 0, 0)
+    systemerror("setpgid", rc != 0)
+end
+include(ARGS[1])
+# Protocol: send lines on stdout using a dedicated FD copy so solver stdout cannot corrupt IPC.
+proto_fd = ccall(:dup, Cint, (Cint,), 1)
+redirect_stdout(stderr)
+proto_out = fdio(proto_fd, true)
+serialize(proto_out, (:ready, Int(pid)))
+flush(proto_out)
+while !eof(stdin)
+    req = deserialize(stdin)
+    req === :quit && break
+    problem_name, solver_name, maxtime = req
+    res = run_single_solve(problem_name, solver_name; maxtime)
+    serialize(proto_out, (:result, res))
+    flush(proto_out)
+end
+"""
+
+function kill_prima_worker()
+    pgid = PRIMA_WORKER_PGID[]
+    proc = PRIMA_WORKER_PROC[]
+    io_in = PRIMA_WORKER_IN[]
+    io_out = PRIMA_WORKER_OUT[]
+    wd = PRIMA_WORKER_WATCHDOG[]
+    if io_in !== nothing
+        try
+            close(io_in)
+        catch end
+    end
+    if io_out !== nothing
+        try
+            close(io_out)
+        catch end
+    end
+    if pgid > 1
+        kill_process_group(pgid)
+        timedwait(() -> !process_group_alive(pgid), 10.0; pollint = 0.05)
+    end
+    if proc !== nothing
+        try
+            wait(proc)
+        catch end
+    end
+    if wd !== nothing
+        try
+            close(wd); wait(wd)
+        catch end
+    end
+    PRIMA_WORKER_PROC[] = nothing
+    PRIMA_WORKER_IN[] = nothing
+    PRIMA_WORKER_OUT[] = nothing
+    PRIMA_WORKER_PGID[] = 0
+    PRIMA_WORKER_WATCHDOG[] = nothing
+    filter!(s -> solver_spec(s).provider != :prima, WARMED_SOLVERS)
+    return nothing
+end
+
+function ensure_prima_worker()
+    proc = PRIMA_WORKER_PROC[]
+    if proc !== nothing && process_running(proc)
+        return true
+    end
+    kill_prima_worker()
+    started = time()
+    blas_threads = BLAS.get_num_threads()
+    in_pipe = Pipe()
+    out_pipe = Pipe()
+    cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) --threads=$(Threads.nthreads()) -e $PRIMA_WORKER_SCRIPT $HARNESS_FILE $blas_threads`
+    proc = run(pipeline(detach(cmd); stdin = in_pipe, stdout = out_pipe, stderr = stderr); wait = false)
+    close(in_pipe.out)
+    close(out_pipe.in)
+    PRIMA_WORKER_PROC[] = proc
+    PRIMA_WORKER_IN[] = in_pipe.in
+    PRIMA_WORKER_OUT[] = out_pipe.out
+    ready_task = @async Serialization.deserialize(out_pipe.out)
+    deadline = BENCHMARK_WORKER_STARTUP_TIMEOUT_SECONDS
+    if timedwait(() -> istaskdone(ready_task), deadline; pollint = 0.1) !== :ok
+        kill_prima_worker()
+        error("PRIMA root-task worker did not initialize within $(deadline)s")
+    end
+    tag, pgid = fetch(ready_task)
+    tag === :ready || (kill_prima_worker(); error("Unexpected PRIMA worker handshake: $tag"))
+    PRIMA_WORKER_PGID[] = pgid
+    PRIMA_WORKER_WATCHDOG[] = start_worker_watchdog(pgid)
+    @printf("PRIMA root-task worker ready (pgid %d, startup %.1fs)\n", pgid, time() - started)
+    return true
+end
+
+function run_single_solve_prima_guarded(
+        problem_name, solver_name; maxtime = SOLVE_TIMEOUT_SECONDS
+    )
+    deadline = hard_timeout_seconds(maxtime)
+    started = time()
+    try
+        ensure_prima_worker()
+        io_in = PRIMA_WORKER_IN[]
+        io_out = PRIMA_WORKER_OUT[]
+        Serialization.serialize(io_in, (problem_name, solver_name, Float64(maxtime)))
+        flush(io_in)
+        waiter = @async Serialization.deserialize(io_out)
+        wait_status = try
+            timedwait(() -> istaskdone(waiter), deadline; pollint = 0.5)
+        catch err
+            err isa InterruptException && kill_prima_worker()
+            rethrow()
+        end
+        if wait_status === :timed_out
+            println(
+                " HARD TIMEOUT: no result after $(deadline)s, killing PRIMA worker " *
+                    "(a fresh worker is started for the next solve)"
+            )
+            kill_prima_worker()
+            return synthetic_solve_row(
+                problem_name, solver_name;
+                secs = deadline, retcode = "HARD_TIMEOUT", status = "TIMEOUT",
+            )
+        end
+        tag, row = fetch(waiter)
+        tag === :result || error("Unexpected PRIMA worker reply: $tag")
+        return row
+    catch err
+        kill_prima_worker()
+        err isa InterruptException && rethrow()
+        bt = catch_backtrace()
+        print_exception(
+            "PRIMA worker failed on $problem_name with $solver_name", err, bt
+        )
+        return synthetic_solve_row(
+            problem_name, solver_name;
+            secs = time() - started, retcode = "WORKER_FAILED", status = "FAILED",
+        )
+    end
+end
+
 function run_single_solve_guarded(
         problem_name, solver_name; maxtime = SOLVE_TIMEOUT_SECONDS
     )
+    if solver_spec(solver_name).provider == :prima
+        return run_single_solve_prima_guarded(problem_name, solver_name; maxtime)
+    end
     worker = ensure_benchmark_worker()
     deadline = hard_timeout_seconds(maxtime)
     started = time()
@@ -1304,3 +1614,5 @@ function plot_work_precision(results, title; metric = :obj_gap, floor = 1.0e-16)
 
     return display(work_precision_plot)
 end
+
+atexit(kill_prima_worker)

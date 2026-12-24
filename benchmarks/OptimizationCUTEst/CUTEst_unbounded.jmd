@@ -5,26 +5,25 @@ author: Prashant Andoriya
 
 # CUTEst Unbounded Constrained Optimization.jl Benchmarks
 
-This benchmark runs constrained problems with free variables from the
+This benchmark runs constrained problems from the
 [CUTEst](https://github.com/JuliaSmoothOptimizers/CUTEst.jl) test set through the
 Optimization.jl interface using `OptimizationNLPModels`. Two candidate pools are used:
 
-  - equality constrained: `CUTEst.select_sif_problems(min_con = 1, only_equ_con = true, only_free_var = true)`
-  - inequality constrained: `CUTEst.select_sif_problems(min_con = 1, only_ineq_con = true, only_free_var = true)`
+  - equality constrained: `CUTEst.select_sif_problems(min_con = 1, only_equ_con = true)`
+  - inequality constrained: `CUTEst.select_sif_problems(min_con = 1, only_ineq_con = true)`
 
 `min_con = 1` requires at least one general (linear or nonlinear) constraint,
-`only_equ_con` keeps problems whose constraints are all equalities, `only_ineq_con` keeps
-problems with no equality constraints, and `only_free_var = true` keeps only problems in
-which every variable is free (no lower or upper bounds). The companion `CUTEst_bounded`
-page includes problems with at least one bounded variable, so the two pages have disjoint
-variable-bound categories that cover their eligible equality and inequality pools.
+`only_equ_con` keeps problems whose constraints are all equalities, and `only_ineq_con` keeps
+problems with no equality constraints. The unbounded page contains problems whose variables
+are all free (`only_free_var = true`). The companion `CUTEst_bounded` page includes every
+constrained problem with at least one variable bound, and `CUTEst_box_bounded` covers
+variable bounds without general constraints.
 
-All four CUTEst pages in this folder share the harness in `cutest_benchmark_utils.jl`,
-which defines the selection constants, the solver constructors, the run loop, and the
-summary and plotting helpers. The prose below describes the harness as it stands;
-refinements to the solver sets, solution-quality metrics, performance profiles, problem
-selection, and timing methodology are tracked in
-[SciMLBenchmarks#1857](https://github.com/SciML/SciMLBenchmarks.jl/issues/1857).
+All five CUTEst pages in this folder share the harness in `cutest_benchmark_utils.jl`,
+which discovers applicable local solvers via `SciMLBenchmarkTools.default_catalog()` /
+`benchmark_plan(..., LocalOptimization(...))` and provides the guarded `Distributed`
+worker runner, warm-up, stratified problem selection, solution-quality verification,
+Dolan–Moré performance profiles, and work-precision plots.
 
 ## Setup
 
@@ -92,34 +91,43 @@ println(join(unbounded_inequality_problems, ", "))
 
 ## Solvers
 
-`CONSTRAINED_SOLVERS` currently contains only `Ipopt`, run through `OptimizationMOI`.
-It is the only optimizer wired into the harness that accepts general equality and
-inequality constraints via Optimization.jl; the Optim.jl algorithms on the unconstrained
-page do not. Ipopt is configured with `max_iter = SOLVE_MAXITERS`,
-`max_wall_time = SOLVE_TIMEOUT_SECONDS`, `tol = 1.0e-6`, `print_level = 0`, and
-`hessian_approximation = "limited-memory"`. The limited-memory setting is used because
-`OptimizationNLPModels` supplies the objective gradient and Hessian and the constraint
-values and Jacobian from the CUTEst model, but not the constraint Hessians needed for an
-exact Hessian of the Lagrangian. The same
-iteration and time limits are also passed to `solve` as `maxiters` and `maxtime`. Adding
-further constrained backends and an exact-Hessian Ipopt variant is item 1 of #1857.
+Constrained local solvers are discovered from `SciMLBenchmarkTools.default_catalog()` via
+`discover_solvers(WARMUP_CONSTRAINED_PROBLEM; coverage = :recommended, include_derivative_free = true)`.
+Because `OptimizationNLPModels` supplies objective gradient/Hessian and constraint
+values/Jacobian (not constraint Hessians) `Ipopt` (`OptimizationIpopt.IpoptOptimizer`) uses
+`hessian_approximation = "limited-memory"` and `MadNLP`
+(`OptimizationMadNLP.MadNLPOptimizer`) uses `MadNLP.CompactLBFGS`.
+`NLopt LD_SLSQP` and `NLopt AUGLAG (LD_LBFGS)` are retained with per-problem applicability
+guards: `nlopt_constraint_form_ok` skips problems whose bounds are not `cons(x) <= 0` or
+`cons(x) == 0`, and SLSQP skips problems with more equality constraints than variables.
+`LBFGSB`, `IPNewton`, and `PRIMA` constrained solvers are skipped during discovery on
+`ncon > 0`.
+
+```julia
+constrained_solvers = discover_solvers(
+    WARMUP_CONSTRAINED_PROBLEM;
+    coverage = :recommended,
+    include_derivative_free = true,
+)
+```
 
 ## Run
 
-Each (problem, solver) pair is solved once by `run_single_solve`. A row records the return
-code as reported by Optimization.jl and a `status` of `OK` when `solve` returned,
-`FAILED` when it threw, or `LOAD_FAILED` when the CUTEst problem could not be
-constructed. The reported time is `sol.stats.time` when the solver provides a finite,
-non-negative value, and otherwise the wall-clock time measured around problem construction
-and `solve` together. `run_benchmarks` errors if a category yields no `OK` rows, so a
-broken environment fails the build instead of producing an empty page.
+Each (problem, solver) pair is solved in a guarded `Distributed` worker process after a
+per-solver warm-up: the first solve measures wall-clock time including any remaining
+compilation (`first_solve_secs`, `compile_secs`), and the second solve on a fresh
+`OptimizationProblem` is the primary `secs` metric (skipped if the first run hit `MaxTime`
+or exceeded `maxtime`). Rows record `solver_class`, return code, `status` (`OK`, `FAILED`,
+`LOAD_FAILED`, `SKIPPED`, or `TIMEOUT`), `solver_reported_secs`, and solution-quality
+measurements (`objective`, `grad_norm`, `cons_viol`). `run_benchmarks` errors if a category
+is degenerate.
 
 ```julia
 unbounded_results = vcat(
     run_benchmarks("unbounded equality constrained", unbounded_equality_problems,
-        CONSTRAINED_SOLVERS),
+        constrained_solvers),
     run_benchmarks("unbounded inequality constrained", unbounded_inequality_problems,
-        CONSTRAINED_SOLVERS),
+        constrained_solvers),
 )
 
 display(unbounded_results)
@@ -127,13 +135,16 @@ display(unbounded_results)
 
 ## Summary
 
-`summarize_results` groups rows by category and solver. `completion_rate` is the share of
-runs with `status == "OK"`, i.e. the solver returned at all. `success_rate` is the share
-of runs whose return code is in `SUCCESS_RETCODES` (`Success`, `Terminated`,
-`FirstOrderOptimal`). Runs that stopped at `MaxIters` or `MaxTime` count as completed but
-not successful. `median_secs` is the median of the per-run time described above over all
-rows for that category and solver, including unsuccessful ones. No solution-quality
-metric (objective value, KKT residual, constraint violation) is recorded yet; see #1857.
+`summarize_results` groups rows by category, solver class, and solver. `completion_rate`
+is the share of runs with `status == "OK"`, `success_rate` is the share of runs whose
+return code is in `SUCCESS_RETCODES` (`Success`, `Terminated`, `FirstOrderOptimal`), and
+`verified_success_rate` additionally verifies solution quality: constraint and bound
+violation at most `FEAS_TOL` (`1e-6`), and either projected gradient norm at most `OPT_TOL`
+(`1e-5`) or relative objective gap at most `GAP_TOL` (`1e-6`) from the best feasible
+objective found for that problem. `median_secs` is the median attempted-run time;
+`median_compile_secs` and `total_compile_secs` cover rows with recorded first-solve
+compilation timings. The Dolan–Moré performance profile compares solve times among
+verified successes.
 
 ```julia
 unbounded_summary = summarize_results(unbounded_results)
