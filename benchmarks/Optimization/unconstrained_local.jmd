@@ -1,0 +1,516 @@
+---
+title: Nonlinear Local Optimization — Unconstrained and Box-Bounded Suite
+author: SciMLBenchmarks.jl Contributors
+---
+
+This benchmark evaluates Julia nonlinear local optimization solvers across 14 classic
+smooth test problems: 10 unconstrained problems (dimension $n = 2$ to $n = 100$) and
+4 box-bounded problems (including problems with active bounds at the solution).
+All objectives use `Optimization.AutoForwardDiff()` for first-order gradients and
+(where requested by Hessian-based solvers) nested forward-mode second-order derivatives.
+
+Solvers are discovered automatically from loaded `SciMLBase.OptimizationAlgSpec`
+metadata via `SciMLBenchmarkTools.autobenchmark` and `SciMLBenchmarkTools.benchmark_plan`
+with `LocalOptimization(coverage = :comprehensive, include_derivative_free = true)`.
+Loaded solver packages include `OptimizationOptimJL`, `OptimizationOptimisers`,
+`OptimizationIpopt`, `OptimizationLBFGSB`, `OptimizationMadNLP`, `OptimizationNLopt`,
+`OptimizationPRIMA`, `OptimizationPolyalgorithms`, and `SimpleOptimization`.
+
+```julia
+using Optimization, OptimizationIpopt, OptimizationLBFGSB, OptimizationMadNLP,
+    OptimizationNLopt, OptimizationOptimJL, OptimizationOptimisers,
+    OptimizationPRIMA, OptimizationPolyalgorithms, SimpleOptimization,
+    ForwardDiff, LinearAlgebra, Statistics, Printf, Logging, Plots,
+    SciMLBenchmarkTools
+
+const AD = Optimization.AutoForwardDiff()
+
+function quiet_call(f)
+    redirect_stdout(devnull) do
+        Logging.with_logger(Logging.NullLogger()) do
+            return f()
+        end
+    end
+end
+
+function silent_autobenchmark(prob, profile; kw...)
+    return quiet_call(() -> autobenchmark(prob, profile; kw...))
+end
+```
+
+## Problem Definitions
+
+Each problem records its dimension, starting point, optional box bounds, and a verified
+optimal objective value $f^*$. For problems without a simple closed-form minimum
+(`Penalty I`, `2D Minimal Surface`, and `Box-Bounded Broyden Tridiagonal`), we compute
+a tight reference value with high-precision solves at startup.
+
+```julia
+function ext_rosenbrock(x, p)
+    s = zero(eltype(x))
+    for i in 1:(length(x) ÷ 2)
+        s += 100 * (x[2i] - x[2i - 1]^2)^2 + (1 - x[2i - 1])^2
+    end
+    return s
+end
+x0_rosenbrock(n) = [isodd(i) ? -1.2 : 1.0 for i in 1:n]
+
+function powell_singular(x, p)
+    s = zero(eltype(x))
+    for k in 1:(length(x) ÷ 4)
+        j = 4 * (k - 1) + 1
+        s += (x[j] + 10 * x[j + 1])^2 + 5 * (x[j + 2] - x[j + 3])^2 +
+             (x[j + 1] - 2 * x[j + 2])^4 + 10 * (x[j] - x[j + 3])^4
+    end
+    return s
+end
+x0_powell(n) = repeat([3.0, -1.0, 0.0, 1.0], n ÷ 4)
+
+function wood(x, p)
+    return 100 * (x[1]^2 - x[2])^2 + (x[1] - 1)^2 + (x[3] - 1)^2 +
+           90 * (x[3]^2 - x[4])^2 + 10.1 * ((x[2] - 1)^2 + (x[4] - 1)^2) +
+           19.8 * (x[2] - 1) * (x[4] - 1)
+end
+
+function beale(x, p)
+    return (1.5 - x[1] * (1 - x[2]))^2 + (2.25 - x[1] * (1 - x[2]^2))^2 +
+           (2.625 - x[1] * (1 - x[2]^3))^2
+end
+
+function helical_valley(x, p)
+    theta = atan(x[2], x[1]) / (2pi)
+    return 100 * ((x[3] - 10 * theta)^2 + (sqrt(x[1]^2 + x[2]^2) - 1)^2) + x[3]^2
+end
+
+function trigonometric(x, p)
+    n = length(x)
+    sc = sum(cos, x)
+    s = zero(eltype(x))
+    for i in 1:n
+        r = n - sc + i * (1 - cos(x[i])) - sin(x[i])
+        s += r^2
+    end
+    return s
+end
+
+function penalty1(x, p)
+    a = 1.0e-5
+    return a * sum(xi -> (xi - 1)^2, x) + (sum(abs2, x) - 0.25)^2
+end
+
+function broyden_tridiag(x, p)
+    n = length(x)
+    s = zero(eltype(x))
+    for i in 1:n
+        r = (3 - 2 * x[i]) * x[i] + 1
+        i > 1 && (r -= x[i - 1])
+        i < n && (r -= 2 * x[i + 1])
+        s += r^2
+    end
+    return s
+end
+
+function minimal_surface_2d(x, p)
+    m = round(Int, sqrt(length(x)))
+    h = 1.0 / (m + 1)
+    inv_h = m + 1.0
+    u(i, j) = (1 <= i <= m && 1 <= j <= m) ? x[(j - 1) * m + i] :
+              ((j == 0 || j == m + 1) ? sin(pi * i * h) : zero(eltype(x)))
+    area = zero(eltype(x))
+    for j in 0:m, i in 0:m
+        ux = (u(i + 1, j) - u(i, j)) * inv_h
+        uy = (u(i, j + 1) - u(i, j)) * inv_h
+        ux2 = (u(i + 1, j + 1) - u(i, j + 1)) * inv_h
+        uy2 = (u(i + 1, j + 1) - u(i + 1, j)) * inv_h
+        area += 0.5 * (sqrt(1 + ux^2 + uy^2) + sqrt(1 + ux2^2 + uy2^2)) * h^2
+    end
+    return area
+end
+
+function hs38(x, p)
+    return 100 * (x[2] - x[1]^2)^2 + (1 - x[1])^2 + 90 * (x[4] - x[3]^2)^2 +
+           (1 - x[3])^2 + 10.1 * ((x[2] - 1)^2 + (x[4] - 1)^2) +
+           19.8 * (x[2] - 1) * (x[4] - 1)
+end
+
+hs45(x, p) = 2.0 - prod(x) / 120.0
+
+function make_prob(f, x0; lb = nothing, ub = nothing)
+    optf = OptimizationFunction(f, AD)
+    return lb === nothing ? OptimizationProblem(optf, copy(x0)) :
+           OptimizationProblem(optf, copy(x0); lb = lb, ub = ub)
+end
+
+# Compute tight numerical reference optima where no closed form is used
+function compute_ref_unconstrained(prob)
+    sol_ntr = quiet_call(() -> solve(prob, Optim.NewtonTrustRegion(); abstol = 1.0e-13, reltol = 1.0e-13, maxiters = 5000))
+    sol_lbfgs = quiet_call(() -> solve(prob, Optim.LBFGS(); abstol = 1.0e-13, reltol = 1.0e-13, maxiters = 20000))
+    return min(sol_ntr.objective, sol_lbfgs.objective)
+end
+
+function compute_ref_bounded(prob)
+    sol_lbfgsb = quiet_call(() -> solve(prob, LBFGSB(); abstol = 1.0e-13, reltol = 1.0e-13, maxiters = 5000))
+    sol_ipopt = quiet_call(() -> solve(prob, IpoptOptimizer(); reltol = 1.0e-12, maxiters = 5000))
+    return (
+        fstar = min(sol_lbfgsb.objective, sol_ipopt.objective),
+        active = count(i -> abs(sol_lbfgsb.u[i] - prob.lb[i]) <= 1.0e-6 || abs(sol_lbfgsb.u[i] - prob.ub[i]) <= 1.0e-6, eachindex(sol_lbfgsb.u)),
+    )
+end
+
+prob_pen1_20 = make_prob(penalty1, Float64.(1:20))
+ref_pen1_20 = compute_ref_unconstrained(prob_pen1_20)
+
+prob_ms_64 = make_prob(minimal_surface_2d, zeros(64))
+ref_ms_64 = compute_ref_unconstrained(prob_ms_64)
+
+prob_box_broyden_50 = make_prob(broyden_tridiag, fill(-0.2, 50); lb = fill(-0.5, 50), ub = fill(0.5, 50))
+ref_box_broyden_50 = compute_ref_bounded(prob_box_broyden_50)
+
+unconstrained_problems = [
+    (name = "ExtRosenbrock (n=20)", prob = make_prob(ext_rosenbrock, x0_rosenbrock(20)), fstar = 0.0, active = 0),
+    (name = "ExtRosenbrock (n=100)", prob = make_prob(ext_rosenbrock, x0_rosenbrock(100)), fstar = 0.0, active = 0),
+    (name = "PowellSingular (n=20)", prob = make_prob(powell_singular, x0_powell(20)), fstar = 0.0, active = 0),
+    (name = "Wood (n=4)", prob = make_prob(wood, [-3.0, -1.0, -3.0, -1.0]), fstar = 0.0, active = 0),
+    (name = "Beale (n=2)", prob = make_prob(beale, [1.0, 1.0]), fstar = 0.0, active = 0),
+    (name = "HelicalValley (n=3)", prob = make_prob(helical_valley, [-1.0, 0.0, 0.0]), fstar = 0.0, active = 0),
+    (name = "Trigonometric (n=20)", prob = make_prob(trigonometric, fill(1.0 / 20, 20)), fstar = 0.0, active = 0),
+    (name = "PenaltyI (n=20)", prob = prob_pen1_20, fstar = ref_pen1_20, active = 0),
+    (name = "BroydenTridiag (n=50)", prob = make_prob(broyden_tridiag, fill(-1.0, 50)), fstar = 0.0, active = 0),
+    (name = "MinimalSurface2D (n=64)", prob = prob_ms_64, fstar = ref_ms_64, active = 0),
+]
+
+bounded_problems = [
+    (name = "BoxExtRosenbrock (n=20)", prob = make_prob(ext_rosenbrock, [isodd(i) ? -1.2 : 0.5 for i in 1:20]; lb = fill(-2.0, 20), ub = fill(0.8, 20)), fstar = 0.4, active = 10),
+    (name = "BoxBroydenTridiag (n=50)", prob = prob_box_broyden_50, fstar = ref_box_broyden_50.fstar, active = ref_box_broyden_50.active),
+    (name = "HS38 (n=4)", prob = make_prob(hs38, [-3.0, -1.0, -3.0, -1.0]; lb = fill(-10.0, 4), ub = fill(10.0, 4)), fstar = 0.0, active = 0),
+    (name = "HS45 (n=5)", prob = make_prob(hs45, [0.5, 1.0, 1.5, 2.0, 2.5]; lb = zeros(5), ub = [1.0, 2.0, 3.0, 4.0, 5.0]), fstar = 1.0, active = 5),
+]
+```
+
+Note on `Trigonometric (n=20)`: while $x^* = 0$ gives the global minimum $f^* = 0$, the
+standard Moré-Garbow-Hillstrom starting point $x_0 = \frac{1}{n}\mathbf{1}$ lies near a
+well-known local stationary point around $f \approx 1.35 \times 10^{-6}$ (or
+$6.86 \times 10^{-6}$), so local solvers may converge to that basin rather than $f^* = 0$.
+
+```julia; echo = false; wrap = false; results = "md2html"
+io = IOBuffer()
+println(io, "| Problem | Category | n | Active bounds | Reference f* |")
+println(io, "|:--|:--|--:|--:|--:|")
+for (cat, list) in (("Unconstrained", unconstrained_problems), ("Box-bounded", bounded_problems))
+    for item in list
+        @printf(io, "| %s | %s | %d | %d | %.12g |\n",
+            item.name, cat, length(item.prob.u0), item.active, item.fstar)
+    end
+end
+Base.Text(String(take!(io)))
+```
+
+## Work-Precision Showcases
+
+Representative work-precision sweeps generated via
+`SciMLBenchmarkTools.autobenchmark(..., LocalOptimization(coverage = :comprehensive, include_derivative_free = true); best_ranking = :pareto)`.
+Each tolerance point runs `numruns = 5` timed repetitions with a finite `timeout = 15.0`
+seconds so slow derivative-free solvers cannot stall the benchmark.
+
+```julia
+function run_showcase(item; abstols = 1.0 ./ 10.0 .^ (3:8), maxiters = 2000, numruns = 5, timeout = 15.0)
+    profile = LocalOptimization(
+        coverage = :comprehensive,
+        include_derivative_free = true,
+        opt_value = item.fstar,
+        abstols = abstols,
+        reltols = abstols,
+        maxiters = maxiters,
+        numruns = numruns,
+        timeout = timeout,
+    )
+    return silent_autobenchmark(
+        item.prob, profile;
+        env = @__MODULE__,
+        best_ranking = :pareto,
+        problem_name = item.name,
+    )
+end
+```
+
+### Extended Rosenbrock (`n = 20`)
+
+```julia
+report_ros20 = run_showcase(unconstrained_problems[1])
+for view in plot_views(report_ros20)
+    display(plot(view))
+end
+```
+
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report_ros20))
+```
+
+### Powell Singular (`n = 20`)
+
+```julia
+report_pow20 = run_showcase(unconstrained_problems[3])
+for view in plot_views(report_pow20)
+    display(plot(view))
+end
+```
+
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report_pow20))
+```
+
+### Broyden Tridiagonal (`n = 50`)
+
+```julia
+report_broy50 = run_showcase(unconstrained_problems[9])
+for view in plot_views(report_broy50)
+    display(plot(view))
+end
+```
+
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report_broy50))
+```
+
+### Box-Bounded Extended Rosenbrock (`n = 20`)
+
+```julia
+report_box_ros20 = run_showcase(bounded_problems[1])
+for view in plot_views(report_box_ros20)
+    display(plot(view))
+end
+```
+
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report_box_ros20))
+```
+
+## Multi-Problem Sweep and Dolan-Moré Performance Profiles
+
+To compare robustness and speed across every problem in each category, we use
+`SciMLBenchmarkTools.benchmark_plan` to automatically discover all compatible loaded
+solvers, then execute each solver once after warm-up with a finite time budget
+(`maxtime = 10.0` seconds, `maxiters = 2000`, target tolerance `1e-6`). A solve counts as
+**successful** when it returns a finite objective with
+$|f(x) - f^*| \le \max(10^{-4}, 10^{-4} |f^*|)$.
+
+For `OptimizationPRIMA` solvers (which use `rhobeg`/`rhoend` and `maxfun` rather than
+`abstol`/`reltol`/`maxtime`), we pass `maxiters` only. `PRIMA.UOBYQA` enforces
+`maxfun >= (n+1)(n+2)/2 + 1` with dense O(n^4) trust-region work and ignores `maxtime`,
+so it is skipped for `n > 30` in the cross-problem sweep to keep weaving bounded.
+
+```julia
+const _SETUP_META_KEYS = (:alg, :tags, :spec_id, :name, :auto_tags,
+    :allow_maxiters_retcode, :fixed_budget, :prob_choice, :abstol, :reltol)
+
+function safe_solve(prob, setup; tol = 1.0e-6, maxiters = 2000, maxtime = 10.0)
+    alg = setup[:alg]
+    tags = get(setup, :tags, Symbol[])
+    extra = Dict{Symbol, Any}(k => v for (k, v) in setup if !(k in _SETUP_META_KEYS))
+    kw = if :prima in tags
+        merge(extra, Dict{Symbol, Any}(:maxiters => maxiters))
+    else
+        merge(extra, Dict{Symbol, Any}(:abstol => tol, :reltol => tol, :maxiters => maxiters, :maxtime => maxtime))
+    end
+    t0 = time_ns()
+    sol = quiet_call(() -> solve(prob, alg; kw...))
+    dt = (time_ns() - t0) * 1.0e-9
+    return sol, dt
+end
+
+function run_category_sweep(items; tol = 1.0e-6, maxiters = 2000, maxtime = 10.0, gap_tol = 1.0e-4)
+    profile = LocalOptimization(
+        coverage = :comprehensive,
+        include_derivative_free = true,
+        opt_value = 0.0,
+        maxiters = maxiters,
+        numruns = 1,
+        timeout = maxtime,
+    )
+    # Discover union of compatible solvers across all problems in category
+    solver_order = Symbol[]
+    solver_names = Dict{Symbol, String}()
+    plans = Vector{Any}(undef, length(items))
+    for (pi, item) in enumerate(items)
+        plan = benchmark_plan(item.prob, profile; env = @__MODULE__, problem_name = item.name)
+        plans[pi] = plan
+        lane = plan.lanes[1]
+        for (sid, s) in zip(lane.spec_ids, lane.setups)
+            if !haskey(solver_names, sid)
+                push!(solver_order, sid)
+                solver_names[sid] = String(s[:name])
+            end
+        end
+    end
+
+    np = length(items)
+    ns = length(solver_order)
+    times = fill(NaN, np, ns)
+    gaps = fill(NaN, np, ns)
+    solved = falses(np, ns)
+    failed = falses(np, ns)
+    applicable = falses(np, ns)
+
+    for (pi, item) in enumerate(items)
+        lane = plans[pi].lanes[1]
+        sid_to_setup = Dict(sid => s for (sid, s) in zip(lane.spec_ids, lane.setups))
+        for (si, sid) in enumerate(solver_order)
+            haskey(sid_to_setup, sid) || continue
+            applicable[pi, si] = true
+            setup = sid_to_setup[sid]
+            if sid === :prima_uobyqa && length(item.prob.u0) > 30
+                failed[pi, si] = true
+                continue
+            end
+            try
+                # Warm-up solve (captures compilation outside timed solve)
+                safe_solve(item.prob, setup; tol = tol, maxiters = maxiters, maxtime = maxtime)
+                sol, dt = safe_solve(item.prob, setup; tol = tol, maxiters = maxiters, maxtime = maxtime)
+                obj = Float64(sol.objective)
+                if isfinite(obj)
+                    gap = abs(obj - item.fstar)
+                    times[pi, si] = dt
+                    gaps[pi, si] = gap
+                    thresh = max(gap_tol, gap_tol * abs(item.fstar))
+                    solved[pi, si] = gap <= thresh
+                    if !solved[pi, si]
+                        failed[pi, si] = true
+                    end
+                else
+                    failed[pi, si] = true
+                end
+            catch
+                failed[pi, si] = true
+            end
+        end
+    end
+
+    return (;
+        solver_ids = solver_order,
+        solver_names = [solver_names[sid] for sid in solver_order],
+        times, gaps, solved, failed, applicable,
+    )
+end
+
+function dolan_more_plot(res; title::String, max_ratio::Float64 = 100.0)
+    np, ns = size(res.times)
+    ratios = fill(Inf, np, ns)
+    for pi in 1:np
+        best = Inf
+        for si in 1:ns
+            if res.solved[pi, si] && isfinite(res.times[pi, si]) && res.times[pi, si] > 0
+                best = min(best, res.times[pi, si])
+            end
+        end
+        if isfinite(best)
+            for si in 1:ns
+                if res.solved[pi, si] && isfinite(res.times[pi, si])
+                    ratios[pi, si] = res.times[pi, si] / best
+                end
+            end
+        end
+    end
+
+    # Rank solvers by total solved then median ratio for readable legend order
+    order = sort(1:ns; by = si -> (-count(@view res.solved[:, si]), begin
+        rs = filter(isfinite, @view ratios[:, si])
+        isempty(rs) ? Inf : median(rs)
+    end))
+
+    p = plot(;
+        title = title,
+        xlabel = "Performance ratio tau (time / best solver time)",
+        ylabel = "Fraction of problems solved",
+        xscale = :log10,
+        xlims = (1.0, max_ratio),
+        ylims = (0.0, 1.05),
+        legend = :outertopright,
+        size = (920, 480),
+        left_margin = 5Plots.mm,
+        bottom_margin = 5Plots.mm,
+    )
+
+    for si in order
+        rs = sort(filter(r -> isfinite(r) && r <= max_ratio, @view ratios[:, si]))
+        xs = Float64[1.0]
+        ys = Float64[0.0]
+        for (k, r) in enumerate(rs)
+            push!(xs, r)
+            push!(ys, (k - 1) / np)
+            push!(xs, r)
+            push!(ys, k / np)
+        end
+        push!(xs, max_ratio)
+        push!(ys, length(rs) / np)
+        plot!(p, xs, ys; label = res.solver_names[si], linewidth = 2)
+    end
+    return p
+end
+
+function scoreboard_markdown(res; title::String)
+    np, ns = size(res.times)
+    rows = NamedTuple[]
+    for si in 1:ns
+        n_app = count(@view res.applicable[:, si])
+        n_sol = count(@view res.solved[:, si])
+        n_fail = count(@view res.failed[:, si])
+        t_vals = [res.times[pi, si] for pi in 1:np if res.solved[pi, si] && isfinite(res.times[pi, si])]
+        g_vals = [res.gaps[pi, si] for pi in 1:np if isfinite(res.gaps[pi, si])]
+        push!(rows, (;
+            name = res.solver_names[si],
+            solved = n_sol,
+            applicable = n_app,
+            rate = n_app > 0 ? 100.0 * n_sol / n_app : 0.0,
+            med_ms = isempty(t_vals) ? NaN : 1.0e3 * median(t_vals),
+            med_gap = isempty(g_vals) ? NaN : median(g_vals),
+            failed = n_fail,
+        ))
+    end
+    sort!(rows; by = r -> (-r.solved, isnan(r.med_ms) ? Inf : r.med_ms))
+    io = IOBuffer()
+    println(io, "### ", title)
+    println(io)
+    println(io, "| Solver | Solved | Success Rate | Median Time (ms) | Median Gap | Non-converged / Failed |")
+    println(io, "|:--|--:|--:|--:|--:|--:|")
+    for r in rows
+        t_str = isnan(r.med_ms) ? "-" : @sprintf("%.3f", r.med_ms)
+        g_str = isnan(r.med_gap) ? "-" : @sprintf("%.2e", r.med_gap)
+        @printf(io, "| %s | %d/%d | %.1f%% | %s | %s | %d |\n",
+            r.name, r.solved, r.applicable, r.rate, t_str, g_str, r.failed)
+    end
+    return String(take!(io))
+end
+```
+
+### Unconstrained Suite (10 Problems)
+
+```julia
+res_uncon = run_category_sweep(unconstrained_problems; tol = 1.0e-6, maxiters = 2000, maxtime = 10.0, gap_tol = 1.0e-4)
+dolan_more_plot(res_uncon; title = "Dolan-Moré Performance Profile — Unconstrained (10 problems)", max_ratio = 1000.0)
+```
+
+```julia; wrap = false; results = "md2html"
+Base.Text(scoreboard_markdown(res_uncon; title = "Unconstrained Cross-Problem Scoreboard"))
+```
+
+### Box-Bounded Suite (4 Problems)
+
+```julia
+res_box = run_category_sweep(bounded_problems; tol = 1.0e-6, maxiters = 2000, maxtime = 10.0, gap_tol = 1.0e-4)
+dolan_more_plot(res_box; title = "Dolan-Moré Performance Profile — Box-Bounded (4 problems)", max_ratio = 1000.0)
+```
+
+```julia; wrap = false; results = "md2html"
+Base.Text(scoreboard_markdown(res_box; title = "Box-Bounded Cross-Problem Scoreboard"))
+```
+
+```julia
+Threads.nthreads()
+```
+
+## Appendix
+
+```julia, echo = false
+using SciMLBenchmarks
+SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder], WEAVE_ARGS[:file])
+```
