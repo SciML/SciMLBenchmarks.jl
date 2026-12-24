@@ -399,8 +399,6 @@ solvers_scaling = [
         name = "Mod. Powell [MINPACK]", alg = CMINPACK())
 ]
 
-GC.enable(false) # for PETSc
-
 runtimes_scaling = fill(-1.0, length(solvers_scaling), length(Ns))
 
 for (i, N) in enumerate(Ns)
@@ -431,7 +429,8 @@ for (i, N) in enumerate(Ns)
            (alg isa CMINPACK && N > 32) ||
            (alg isa KINSOL && N > 64) ||
            (alg isa NLsolveJL && N > 64 && alg.method == :trust_region) ||
-           (alg isa GeneralizedFirstOrderAlgorithm && alg.name == :TrustRegion && N > 64) ||
+           (alg isa GeneralizedFirstOrderAlgorithm && alg.name == :TrustRegion &&
+            ((ptype == :none && N > 32) || N > 64)) ||
            (alg isa NLsolveJL && N > 64 && alg.method == :newton) ||
            (alg isa GeneralizedFirstOrderAlgorithm && alg.name == :NewtonRaphson &&
             N > 64 && ptype == :none) ||
@@ -464,14 +463,7 @@ for (i, N) in enumerate(Ns)
 
     println()
 
-    # PETSc needs GC off during its solves; collect between sizes to bound memory.
-    GC.enable(true)
-    GC.gc()
-    GC.enable(false)
 end
-
-# The work-precision sweep below runs many small solves; keep the collector on.
-GC.enable(true)
 
 # Normalize timeout sentinels for plotting (log-scale).
 runtimes_scaling = map(x -> x == -1 ? NaN : x, runtimes_scaling)
