@@ -14,12 +14,14 @@ metadata via `SciMLBenchmarkTools.autobenchmark` and `SciMLBenchmarkTools.benchm
 with `LocalOptimization(coverage = :comprehensive, include_derivative_free = true)`.
 Loaded solver packages include `OptimizationOptimJL`, `OptimizationOptimisers`,
 `OptimizationIpopt`, `OptimizationLBFGSB`, `OptimizationMadNLP`, `OptimizationNLopt`,
-`OptimizationPRIMA`, `OptimizationPolyalgorithms`, and `SimpleOptimization`.
+`OptimizationPolyalgorithms`, and `SimpleOptimization` (`OptimizationPRIMA` is
+omitted because `PRIMA_jll` ships `libprimac.so` requiring an executable stack, which
+fails `dlopen` on glibc 2.41+ Linux runners).
 
 ```julia
 using Optimization, OptimizationIpopt, OptimizationLBFGSB, OptimizationMadNLP,
     OptimizationNLopt, OptimizationOptimJL, OptimizationOptimisers,
-    OptimizationPRIMA, OptimizationPolyalgorithms, SimpleOptimization,
+    OptimizationPolyalgorithms, SimpleOptimization,
     ForwardDiff, LinearAlgebra, Statistics, Printf, Logging, Plots,
     SciMLBenchmarkTools
 
@@ -294,24 +296,14 @@ solvers, then execute each solver once after warm-up with a finite time budget
 **successful** when it returns a finite objective with
 $|f(x) - f^*| \le \max(10^{-4}, 10^{-4} |f^*|)$.
 
-For `OptimizationPRIMA` solvers (which use `rhobeg`/`rhoend` and `maxfun` rather than
-`abstol`/`reltol`/`maxtime`), we pass `maxiters` only. `PRIMA.UOBYQA` enforces
-`maxfun >= (n+1)(n+2)/2 + 1` with dense O(n^4) trust-region work and ignores `maxtime`,
-so it is skipped for `n > 30` in the cross-problem sweep to keep weaving bounded.
-
 ```julia
 const _SETUP_META_KEYS = (:alg, :tags, :spec_id, :name, :auto_tags,
     :allow_maxiters_retcode, :fixed_budget, :prob_choice, :abstol, :reltol)
 
 function safe_solve(prob, setup; tol = 1.0e-6, maxiters = 2000, maxtime = 10.0)
     alg = setup[:alg]
-    tags = get(setup, :tags, Symbol[])
     extra = Dict{Symbol, Any}(k => v for (k, v) in setup if !(k in _SETUP_META_KEYS))
-    kw = if :prima in tags
-        merge(extra, Dict{Symbol, Any}(:maxiters => maxiters))
-    else
-        merge(extra, Dict{Symbol, Any}(:abstol => tol, :reltol => tol, :maxiters => maxiters, :maxtime => maxtime))
-    end
+    kw = merge(extra, Dict{Symbol, Any}(:abstol => tol, :reltol => tol, :maxiters => maxiters, :maxtime => maxtime))
     t0 = time_ns()
     sol = quiet_call(() -> solve(prob, alg; kw...))
     dt = (time_ns() - t0) * 1.0e-9
@@ -358,10 +350,6 @@ function run_category_sweep(items; tol = 1.0e-6, maxiters = 2000, maxtime = 10.0
             haskey(sid_to_setup, sid) || continue
             applicable[pi, si] = true
             setup = sid_to_setup[sid]
-            if sid === :prima_uobyqa && length(item.prob.u0) > 30
-                failed[pi, si] = true
-                continue
-            end
             try
                 # Warm-up solve (captures compilation outside timed solve)
                 safe_solve(item.prob, setup; tol = tol, maxiters = maxiters, maxtime = maxtime)

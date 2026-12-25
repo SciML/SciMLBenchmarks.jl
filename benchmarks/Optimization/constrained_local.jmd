@@ -8,8 +8,8 @@ This benchmark evaluates Julia nonlinearly constrained local optimization solver
 constraints, box bounds, and a 20-variable hanging chain (catenary) problem.
 
 All constraints are expressed in canonical form so every constrained solver package
-(`OptimizationIpopt`, `OptimizationMadNLP`, `OptimizationNLopt`, `OptimizationOptimJL.IPNewton`,
-and `OptimizationPRIMA`) receives the identical problem formulation:
+(`OptimizationIpopt`, `OptimizationMadNLP`, `OptimizationNLopt`, and
+`OptimizationOptimJL.IPNewton`) receives the identical problem formulation:
 
 - Inequalities: $g(x) \le 0$ (`lcons = -Inf, ucons = 0.0`)
 - Equalities: $h(x) = 0$ (`lcons = 0.0, ucons = 0.0`)
@@ -19,16 +19,16 @@ automatically via `SciMLBenchmarkTools.autobenchmark` and
 `SciMLBenchmarkTools.benchmark_plan` with
 `LocalOptimization(coverage = :comprehensive, include_derivative_free = true)`.
 
-> Note on solver capabilities: `OptimizationLBFGSB` handles general nonlinear constraints
-> through an internal augmented-Lagrangian wrapper (`allowsconstraints(::LBFGSB) = true`).
-> `PRIMA.LINCOA` targets linear inequality constraints yet advertises `allowsconstraints`
-> in `SciMLBase` metadata; it is therefore discovered by `benchmark_plan` and reported in
-> the failure tables for transparency.
+> Note on solver availability and capabilities: `OptimizationLBFGSB` handles general
+> nonlinear constraints through an internal augmented-Lagrangian wrapper
+> (`allowsconstraints(::LBFGSB) = true`). `OptimizationPRIMA` is omitted because
+> `PRIMA_jll` ships `libprimac.so` requiring an executable stack, which fails `dlopen`
+> on glibc 2.41+ Linux runners.
 
 ```julia
 using Optimization, OptimizationIpopt, OptimizationLBFGSB, OptimizationMadNLP,
     OptimizationNLopt, OptimizationOptimJL, OptimizationOptimisers,
-    OptimizationPRIMA, OptimizationPolyalgorithms, SimpleOptimization,
+    OptimizationPolyalgorithms, SimpleOptimization,
     ForwardDiff, LinearAlgebra, Statistics, Printf, Logging, Plots,
     SciMLBenchmarkTools
 
@@ -78,7 +78,7 @@ Notes on specific formulations:
   log-barrier interior-point methods such as `Optim.IPNewton()` start cleanly without
   hitting a boundary singularity (the classic Hock-Schittkowski boundary start
   `[1, 5, 5, 1]` causes `IPNewton` to produce `NaN`). In IEEE Float64, `Ipopt`, `MadNLP`,
-  `IPNewton`, and `COBYLA` all agree on $f^* \approx 17.01401727$ (within
+  and `IPNewton` all agree on $f^* \approx 17.01401727$ (within
   $1.3 \times 10^{-7}$ of the classic rounded literature value `17.014017145179164`);
   we use the verified solver optimum for tight work-precision gap plots.
 - **Catenary (`n = 20`)**: 10 interior nodes $(x_i, y_i)$ suspended between $(0, 0)$ and
@@ -333,9 +333,6 @@ Base.Text(report_summary_markdown(report_cat))
 Across all 8 constrained problems, we use `SciMLBenchmarkTools.benchmark_plan` to
 discover all compatible loaded solvers automatically and run each solver after warm-up
 with a finite time budget (`maxtime = 15.0` seconds, `maxiters = 1500`, tolerance `1e-6`).
-For `OptimizationPRIMA` solvers (`COBYLA` and `LINCOA`), we pass `maxiters` only since
-those wrappers do not accept `abstol`, `reltol`, or `maxtime`.
-
 A solve counts as **successful** when it returns a finite objective satisfying both:
 
 - Optimality: $|f(x) - f^*| \le \max(10^{-3}, 10^{-3} |f^*|)$
@@ -347,13 +344,8 @@ const _SETUP_META_KEYS = (:alg, :tags, :spec_id, :name, :auto_tags,
 
 function safe_solve(prob, setup; tol = 1.0e-6, maxiters = 1500, maxtime = 15.0)
     alg = setup[:alg]
-    tags = get(setup, :tags, Symbol[])
     extra = Dict{Symbol, Any}(k => v for (k, v) in setup if !(k in _SETUP_META_KEYS))
-    kw = if :prima in tags
-        merge(extra, Dict{Symbol, Any}(:maxiters => maxiters))
-    else
-        merge(extra, Dict{Symbol, Any}(:abstol => tol, :reltol => tol, :maxiters => maxiters, :maxtime => maxtime))
-    end
+    kw = merge(extra, Dict{Symbol, Any}(:abstol => tol, :reltol => tol, :maxiters => maxiters, :maxtime => maxtime))
     t0 = time_ns()
     sol = quiet_call(() -> solve(prob, alg; kw...))
     dt = (time_ns() - t0) * 1.0e-9
