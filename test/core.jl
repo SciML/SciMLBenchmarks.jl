@@ -354,11 +354,10 @@ end
     end
 end
 
-@testset "NeuralNetworks V100 environment" begin
+@testset "NeuralNetworks GPU environment" begin
     folder = joinpath(dirname(@__DIR__), "benchmarks", "NeuralNetworks")
     preferences_path = joinpath(folder, "LocalPreferences.toml")
     project = read(joinpath(folder, "Project.toml"), String)
-    manifest = read(joinpath(folder, "Manifest.toml"), String)
     python_dependencies = read(joinpath(folder, "CondaPkg.toml"), String)
     benchmark = read(joinpath(folder, "simple_networks.jmd"), String)
 
@@ -366,36 +365,23 @@ end
     if isfile(preferences_path)
         preferences = read(preferences_path, String)
         @test occursin(
-            "[CUDA_Runtime_jll]\n__clear__ = [\"local\"]\nversion = \"12.8\"", preferences
+            "[CUDA_Runtime_jll]\n__clear__ = [\"local\"]", preferences
         )
-        @test occursin(
-            "[Reactant_jll]\ncuda_version = \"12.8\"\ngpu = \"cuda\"", preferences
-        )
+        @test !occursin("version = \"12.8\"", preferences)
+        @test !occursin("cuda_version = \"12.8\"", preferences)
+        @test !occursin("[Reactant_jll]", preferences)
     end
     @test occursin(
         "CUDA_Runtime_jll = \"76a88914-d11a-5bdc-97e0-2f5a05c973a2\"", project
     )
-    @test occursin(
-        "Reactant_jll = \"0192cb87-2b54-54ad-80e0-3be72ad8a3c0\"", project
-    )
-    @test occursin("CUDNN_jll = \"62b44479-cb7b-5706-934f-f13b2eb2e645\"", project)
-    @test occursin("CUDNN_jll = \"=9.10.0\"", project)
-    @test occursin("CUDA = \"5\"", project)
-    @test occursin("cuDNN = \"=1.4.4\"", project)
-    @test occursin("Reactant = \"=0.2.171\"", project)
-    @test occursin(
-        r"(?s)\[\[deps\.CUDNN_jll\]\].*?version = \"9\.10\.0\+0\"", manifest
-    )
-    @test occursin(
-        r"(?s)\[\[deps\.Reactant\]\].*?version = \"0\.2\.171\"", manifest
-    )
-    @test occursin(
-        r"(?s)\[\[deps\.Reactant_jll\]\].*?version = \"0\.0\.251\+0\"", manifest
-    )
-    @test occursin(
-        r"(?s)\[\[deps\.GPUCompiler\]\].*?pinned = true.*?version = \"1\.9\.1\"", manifest
-    )
-    @test occursin("torch = \">=2.0,<2.11\"", python_dependencies)
+    @test !occursin("CUDNN_jll = \"=9.10.0\"", project)
+    @test occursin("CUDA = \"5, 6\"", project)
+    @test occursin("cuDNN = \"1, 6\"", project)
+    @test occursin("Reactant = \"0.2\"", project)
+    @test !occursin("cuDNN = \"=1.4.4\"", project)
+    @test !occursin("Reactant = \"=0.2.171\"", project)
+    @test occursin("torch = \">=2.0\"", python_dependencies)
+    @test !occursin("<2.11", python_dependencies)
     @test occursin(
         "ENV[\"XLA_REACTANT_GPU_MEM_FRACTION\"] = \"0.25\"\n" *
             "ENV[\"XLA_REACTANT_GPU_PREALLOCATE\"] = \"false\"\n" *
