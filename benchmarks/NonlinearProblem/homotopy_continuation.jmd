@@ -32,15 +32,17 @@ The cost is that the solver must traverse the whole ``\lambda`` path, so on prob
 where a direct method converges from ``u_0``, homotopy pays a large constant-factor
 overhead. This benchmark quantifies both sides of that tradeoff by comparing
 NonlinearSolve.jl's homotopy solvers ([`HomotopySweep`](https://docs.sciml.ai/NonlinearSolve/stable/)
-natural-parameter continuation and `ArcLengthContinuation` pseudo-arclength
-continuation, both operating on a `SciMLBase.HomotopyProblem`) against direct methods
+effort-based natural-parameter continuation, `KantorovichHomotopy`
+contraction-based natural-parameter continuation, and `ArcLengthContinuation`
+pseudo-arclength continuation, all operating on a `SciMLBase.HomotopyProblem`)
+against direct methods
 (`NewtonRaphson`, `TrustRegion`, `LevenbergMarquardt`, `Broyden`, and the default
 polyalgorithm) applied to the target ``\lambda = 1`` system from the **same starting
 point**.
 
 Note on API coverage: this benchmark uses the registered homotopy API surface
-(`HomotopyProblem`, `HomotopySweep`, `ArcLengthContinuation`, and the default
-`solve(::HomotopyProblem)` dispatch). `SimpleHomotopySweep` and `HomotopyPolyAlgorithm`
+(`HomotopyProblem`, `HomotopySweep`, `KantorovichHomotopy`, `ArcLengthContinuation`,
+and the default `solve(::HomotopyProblem)` dispatch). `SimpleHomotopySweep` and `HomotopyPolyAlgorithm`
 exist on NonlinearSolve.jl master but are not yet in a registered release, so they are
 not benchmarked here yet. `ArcLengthContinuation` currently requires an
 `AbstractArray` state, so the scalar test problems are formulated as 1-element vectors.
@@ -187,9 +189,17 @@ uref_ramp = [2.0]
 # Solvers
 
 ```julia
+# Match predictor, initial continuation increment, and default tolerances between
+# HomotopySweep and KantorovichHomotopy with a single NewtonRaphson corrector
+# (HomotopySweep defaults to :secant; KantorovichHomotopy defaults to :constant).
 homotopy_solvers = [
     (; name = "HomotopySweep (default inner)", alg = HomotopySweep()),
-    (; name = "HomotopySweep (NewtonRaphson)", alg = HomotopySweep(inner = NewtonRaphson())),
+    (; name = "HomotopySweep (NewtonRaphson)",
+        alg = HomotopySweep(inner = NewtonRaphson(), predictor = :secant,
+            initial_step_factor = 0.1)),
+    (; name = "KantorovichHomotopy (NewtonRaphson)",
+        alg = KantorovichHomotopy(inner = NewtonRaphson(), predictor = :secant,
+            initial_step_factor = 0.1)),
     (; name = "ArcLengthContinuation (secant)", alg = ArcLengthContinuation()),
     (; name = "ArcLengthContinuation (tangent)",
         alg = ArcLengthContinuation(predictor = :tangent)),
@@ -206,11 +216,25 @@ direct_solvers = [
 ```
 
 Benchmark helpers. For each solver we record the return code, whether the solver reached
-the reference root, the number of residual calls of a single solve, and the minimum wall
-time over repeated runs (via BenchmarkTools).
+the reference root (distinguishing a small target residual on a different branch from a
+plain failure), the number of residual calls of a single solve, the target endpoint
+residual ``\|f(u)\|_\infty`` evaluated at ``\lambda = 1`` after recording the call count
+(so failed homotopy solves that stop at ``\lambda < 1`` still report the target residual),
+the error against the reference root, and the minimum wall time over repeated runs (via
+BenchmarkTools).
 
 ```julia
-function run_solver(prob, alg, uref)
+function endpoint_residual(prob, u)
+    if SciMLBase.isinplace(prob)
+        du = similar(u)
+        prob.f(du, u, prob.p)
+        return norm(du, Inf)
+    else
+        return norm(prob.f(u, prob.p), Inf)
+    end
+end
+
+function run_solver(prob, alg, uref; target = prob)
     reset_calls!()
     local sol
     try
@@ -218,23 +242,36 @@ function run_solver(prob, alg, uref)
     catch err
         Base.printstyled("[Warn] Solver threw $(typeof(err)).\n"; color = :red)
         return (; retcode = "exception", success = false, correct = false,
-            calls = CALLS[], err = NaN, time = NaN)
+            outcome = "no", calls = CALLS[], resid = NaN, err = NaN, time = NaN)
     end
     calls = CALLS[]
     success = SciMLBase.successful_retcode(sol.retcode)
+    resid = endpoint_residual(target, sol.u)
     err = norm(sol.u .- uref, Inf)
     correct = success && err < 1e-6
+    outcome = if correct
+        "yes"
+    elseif resid < 1e-6 && err >= 1e-6
+        "other branch"
+    else
+        "no"
+    end
     time = alg === nothing ? (@belapsed solve($prob)) : (@belapsed solve($prob, $alg))
-    return (; retcode = string(sol.retcode), success, correct, calls, err, time)
+    return (; retcode = string(sol.retcode), success, correct, outcome, calls, resid, err,
+        time)
 end
 
 function benchmark_case(hprob, dprob, uref)
     results = []
     for s in homotopy_solvers
-        push!(results, (; s.name, kind = "homotopy", run_solver(hprob, s.alg, uref)...))
+        push!(results,
+            (; s.name, kind = "homotopy",
+                run_solver(hprob, s.alg, uref; target = dprob)...))
     end
     for s in direct_solvers
-        push!(results, (; s.name, kind = "direct", run_solver(dprob, s.alg, uref)...))
+        push!(results,
+            (; s.name, kind = "direct",
+                run_solver(dprob, s.alg, uref; target = dprob)...))
     end
     return results
 end
@@ -245,13 +282,13 @@ fmt_err(e) = isnan(e) ? "—" : string(round(e; sigdigits = 3))
 
 function result_table(results)
     data = permutedims(reduce(hcat,
-        [[r.name, r.kind, r.retcode, r.correct ? "yes" : "no", r.calls,
-             fmt_err(r.err), fmt_time(r.time)] for r in results]))
+        [[r.name, r.kind, r.retcode, r.outcome, r.calls,
+             fmt_err(r.resid), fmt_err(r.err), fmt_time(r.time)] for r in results]))
     io = IOBuffer()
     println(io, "```@raw html")
     pretty_table(io, data; backend = :html, alignment = :c,
-        column_labels = ["Solver", "Kind", "Return Code", "Correct Root",
-            "Residual Calls", "‖u - u*‖∞", "Time"])
+        column_labels = ["Solver", "Kind", "Return Code", "Target Root",
+            "Residual Calls", "‖f(u)‖∞", "‖u - u*‖∞", "Time"])
     println(io, "```")
     return Base.Text(String(take!(io)))
 end
@@ -270,10 +307,11 @@ res_quad = benchmark_case(HomotopyProblem(h_quad, copy(u0_quad)),
 result_table(res_quad)
 ```
 
-All solvers find the root. In the latest run the direct methods need 2–29 residual calls
-against 69–84 for the homotopy solvers, and all of them except `LevenbergMarquardt` are
-faster in wall time than every homotopy solver — this is the constant-factor
-path-traversal overhead you pay for homotopy when the direct solve was never in danger.
+All solvers find the root. Direct methods need 2–28 residual calls against 62–84 for the
+homotopy solvers — this is the constant-factor path-traversal overhead you pay for homotopy
+when the direct solve was never in danger. With matched `NewtonRaphson`,
+`predictor = :secant`, and `initial_step_factor = 0.1`, `KantorovichHomotopy` uses slightly
+fewer residual calls than `HomotopySweep` (62 vs 69).
 
 ## Problem 2: S-curve with folds
 
@@ -296,17 +334,19 @@ the ``\lambda = 1`` cubic has a single real root, but it is exactly the failure 
 that returns a wrong-basin root when multiple roots exist. `ArcLengthContinuation`
 (with either predictor) follows the branch connected to the starting point, rounding both
 folds in the augmented ``(u, \lambda)`` space. Both `HomotopySweep` variants stop at the
-first fold, ``(\lambda, u) \approx (5/6, -1)``, and report failure; the ``\|u - u^*\|_\infty``
-of 3.1 is the distance from ``u = -1`` to the root. This is the expected limit of
+first fold, ``(\lambda, u) \approx (5/6, -1)``, and report `MaxIters`; their target
+endpoint residual is ``\|f(u)\|_\infty = 1.0`` and ``\|u - u^*\|_\infty = 3.1`` is the
+distance from ``u = -1`` to the root. This is the expected limit of monotone
 natural-parameter continuation: past ``\lambda = 5/6`` the branch it is tracking no longer
-exists, so the step size shrinks until the sweep gives up. With the default inner
-polyalgorithm the reported return code is `Default` rather than a failure code. That is
-a reporting bug in the polyalgorithm, which on a failed attempt can return a stale
-subsolver result
-([NonlinearSolve.jl#1322](https://github.com/SciML/NonlinearSolve.jl/pull/1322)).
-The default `solve(prob)` dispatch (`HomotopyPolyAlgorithm`: the sweep, then
-`ArcLengthContinuation` from where the sweep stopped) does reach the root, but it is the
-most expensive successful solver here (2439 residual calls).
+exists. `KantorovichHomotopy (NewtonRaphson)` reports `Success` in 78 residual calls here,
+but not by tracking around the fold: its adaptive step jumps from ``\lambda \approx 0.565``
+straight to ``\lambda = 1.0`` past the fold, where `NewtonRaphson` jumps across the
+critical points onto the upper sheet. That lands on ``u^*`` only because the
+``\lambda = 1`` cubic has a single real root; on a problem with multiple roots at
+``\lambda = 1`` the same jump could converge to a different branch (reported separately as
+`other branch`). The default `solve(prob)` dispatch (`HomotopyPolyAlgorithm`: the sweep,
+then `ArcLengthContinuation` from where the sweep stopped) reaches the root by following
+the curve, but is the most expensive successful solver here (2401 residual calls).
 
 ## Problem 3: n = 50 coupled cubic, good start
 
@@ -405,29 +445,31 @@ The takeaways match the theory of embedding homotopies:
 
  1. **Direct methods win when they work.** On the monotone quadratic and the coupled
     cubic from a good start, direct Newton/quasi-Newton methods need far fewer
-    residual calls than the homotopy solvers and are generally faster in wall time
-    (from the good start, `NewtonRaphson` takes about 58 μs in the latest run against
-    0.6–1.7 ms for the homotopy solvers). Homotopy traverses the full ``\lambda`` path no matter
+    residual calls than the homotopy solvers and are much faster in wall time
+    (from the good start, `NewtonRaphson` needs 52 residual calls against 779–2133 for
+    the homotopy solvers). Homotopy traverses the full ``\lambda`` path no matter
     how easy the target problem is, so it should never be the default for problems where
     a decent initial guess exists.
  2. **Homotopy pays off when the direct solve is fragile.** On the S-curve problem the
-    residual-decrease-enforcing methods (`TrustRegion`, `LevenbergMarquardt`) fail
-    outright from the lower-sheet start, and the methods that do succeed do so by an
+    residual-decrease-enforcing methods (`TrustRegion`, `LevenbergMarquardt`) stall
+    from the lower-sheet start, and the methods that do succeed do so by an
     uncontrolled basin jump that would silently return a wrong-basin root on problems
     with multiple ``\lambda = 1`` roots. `ArcLengthContinuation` delivers the root
     *connected to the starting configuration* — success there is a property of the
-    algorithm, not luck. Natural-parameter continuation is not enough on its own: both
-    `HomotopySweep` variants fail on this problem in the latest run.
- 3. **Sweep vs. arclength.** `HomotopySweep` with a `NewtonRaphson` inner solver is the
-    fastest homotopy solver in wall time on every problem where it succeeds, but it cannot
-    round a fold: a natural-parameter sweep can only get past one by re-converging onto a
-    different point of the curve after the branch folds back, and in the latest run it
-    failed to do so on the S-curve problem. `ArcLengthContinuation` follows the
-    actual solution curve through the folds in the augmented ``(u, \lambda)`` space and
-    is the branch-faithful choice, at the cost of solving an ``(n+1)``-dimensional
-    corrector per step (and, for the `:tangent` predictor, one augmented Jacobian per
-    step, which buys a higher-order prediction that is accurate from the very first
-    step).
+    algorithm, not luck. Monotone natural-parameter continuation is limited at a fold:
+    both `HomotopySweep` variants fail with `MaxIters` near ``\lambda = 5/6``, while
+    `KantorovichHomotopy` only reaches ``u^*`` by stepping over the fold to
+    ``\lambda = 1`` and relying on `NewtonRaphson` to jump onto the upper sheet.
+ 3. **Natural-parameter controllers vs. arclength.** With matched `NewtonRaphson`,
+    `predictor = :secant`, `initial_step_factor = 0.1`, and default tolerances,
+    `KantorovichHomotopy` uses slightly fewer residual calls than `HomotopySweep` on the
+    monotone quadratic (62 vs 69) and the coupled cubic (779 vs 828 from both starts), and
+    nearly the same count on the hard ramp (110 vs 108). Neither natural-parameter method
+    can round a fold: `ArcLengthContinuation` follows the actual solution curve through
+    both folds in the augmented ``(u, \lambda)`` space and is the branch-faithful choice,
+    at the cost of solving an ``(n+1)``-dimensional corrector per step (and, for the
+    `:tangent` predictor, one augmented Jacobian per step, which buys a higher-order
+    prediction that is accurate from the very first step).
  4. **The homotopy cost is start-insensitive.** Comparing the good-start and bad-start
     cubic rows, the direct methods' cost grows several-fold with a bad guess while the
     homotopy solvers' cost barely moves, since their entry point is the easy
