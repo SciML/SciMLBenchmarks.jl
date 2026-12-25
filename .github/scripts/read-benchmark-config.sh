@@ -1,20 +1,60 @@
 #!/bin/bash
 # Shared helper: read runner configuration for a benchmark target.
 # Usage: source this file, then call get_benchmark_config <target>
-# Returns: "runner_json|timeout|julia_version"
-#   e.g. '["self-hosted", "benchmark"]|12000|1.10'
+# Returns: "runner_json|timeout|julia_version|threads"
+#   e.g. '["self-hosted", "benchmark"]|12000|1.10|32'
 
-# Read a key from a TOML file (simple parser for flat keys and arrays)
+# Read a top-level key from a TOML file (stops at the first [table] header).
 read_toml_key() {
     local file="$1" key="$2"
     if [[ ! -f "${file}" ]]; then
         return
     fi
-    local line
-    line=$(grep -E "^${key}\s*=" "${file}" 2>/dev/null | head -1) || true
-    if [[ -n "${line}" ]]; then
-        echo "${line#*=}" | sed 's/^[[:space:]]*//'
+    awk -v key="${key}" '
+        /^[[:space:]]*\[/ { exit }
+        {
+            eq = index($0, "=")
+            if (eq == 0) next
+            k = substr($0, 1, eq - 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+            if (k == key) {
+                v = substr($0, eq + 1)
+                sub(/^[[:space:]]+/, "", v)
+                print v
+                exit
+            }
+        }
+    ' "${file}" 2>/dev/null || true
+}
+
+# Read a key from a named [table] section of a TOML file.
+read_toml_table_key() {
+    local file="$1" table="$2" key="$3"
+    if [[ ! -f "${file}" ]]; then
+        return
     fi
+    awk -v table="${table}" -v key="${key}" '
+        /^[[:space:]]*\[/ {
+            header = $0
+            sub(/^[[:space:]]*\[[[:space:]]*/, "", header)
+            sub(/[[:space:]]*\][[:space:]]*(#.*)?$/, "", header)
+            in_table = (header == table)
+            next
+        }
+        !in_table { next }
+        {
+            eq = index($0, "=")
+            if (eq == 0) next
+            k = substr($0, 1, eq - 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+            if (k == key) {
+                v = substr($0, eq + 1)
+                sub(/^[[:space:]]+/, "", v)
+                print v
+                exit
+            }
+        }
+    ' "${file}" 2>/dev/null || true
 }
 
 # Minimum Julia version — clamp to LTS so old Manifests don't pull ancient versions
@@ -68,15 +108,16 @@ is_split_benchmark() {
 # Get full config for a benchmark target (file or directory)
 get_benchmark_config() {
     local target="$1"
-    local bench_dir
+    local bench_dir bench_name
 
     if [[ -d "${target}" ]]; then
-        bench_dir="${target}"
+        bench_dir="${target%/}"
     else
         bench_dir="$(dirname "${target}")"
     fi
+    bench_name="$(basename "${bench_dir}")"
 
-    local runner timeout julia_version
+    local runner timeout julia_version threads
     local config_file="${bench_dir}/benchmark_config.toml"
     local defaults_file=".github/benchmark_defaults.toml"
 
@@ -96,12 +137,29 @@ get_benchmark_config() {
         timeout="12000"
     fi
 
+    threads=$(read_toml_key "${config_file}" "threads")
+    if [[ -z "${threads}" ]]; then
+        threads=$(read_toml_table_key "${defaults_file}" "threads_overrides" "${bench_name}")
+    fi
+    if [[ -z "${threads}" ]]; then
+        threads=$(read_toml_key "${defaults_file}" "threads")
+    fi
+    threads=${threads%%#*}
+    threads=${threads//[[:space:]]/}
+    if [[ -z "${threads}" ]]; then
+        threads="32"
+    fi
+    if [[ ! "${threads}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Invalid threads setting '${threads}' for ${bench_dir}; expected a positive integer." >&2
+        return 1
+    fi
+
     julia_version=$(get_julia_version "${bench_dir}")
     if [[ -z "${julia_version}" ]]; then
         julia_version="1.10"
     fi
 
-    echo "${runner}|${timeout}|${julia_version}"
+    echo "${runner}|${timeout}|${julia_version}|${threads}"
 }
 
 # Backwards-compatible alias
@@ -109,5 +167,5 @@ get_runner_config() {
     local config
     config=$(get_benchmark_config "$1")
     # Return just runner|timeout for existing callers
-    echo "${config%|*}"
+    echo "${config}" | cut -d'|' -f1-2
 }
