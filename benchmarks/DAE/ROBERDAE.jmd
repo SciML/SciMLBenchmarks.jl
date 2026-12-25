@@ -7,7 +7,7 @@ author: Chris Rackauckas
 using OrdinaryDiffEq, DiffEqDevTools, Sundials, ModelingToolkit, ODEInterfaceDiffEq,
       Plots, DASSL, DASKR, SciMLLogging
 using OrdinaryDiffEqBDF, OrdinaryDiffEqFIRK, OrdinaryDiffEqRosenbrock, OrdinaryDiffEqSDIRK
-using LinearAlgebra
+using LinearAlgebra, PETScDiffEq
 using ModelingToolkit: t_nounits as t, D_nounits as D
 
 @variables y₁(t)=1.0 y₂(t)=0.0 y₃(t)=0.0
@@ -108,6 +108,58 @@ end
 
 ```julia; wrap = false; results = "md2html"
 Base.Text(report_summary_markdown(report; error_floor = 1e-13))
+```
+
+## PETScDiffEq
+
+The next diagram adds [PETScDiffEq.jl](https://github.com/SciML/PETScDiffEq.jl), which calls
+the time integrators of [PETSc's TS](https://petsc.org/release/manual/ts/). `TSDAE` is PETSc's
+BDF at order 5 on the residual form, `TSImplicit` the same BDF on the mass-matrix form, and
+`TSRosW` PETSc's Rosenbrock-W `"ra34pw2"`, which shares its coefficients with `ROS34PW2`.
+At `abstol = 1e-5`, `reltol = 1e-1` both PETSc BDF solves stop with `Unstable` before
+``t = 0.01``, so this diagram starts one step tighter.
+
+```julia
+petsc_probs = [daeprob, mmprob]
+petsc_refs = [ref_sol, mm_refsol]
+petsc_abstols = 1.0 ./ 10.0 .^ (6:8)
+petsc_reltols = 1.0 ./ 10.0 .^ (2:4)
+petsc_setups = [Dict(:prob_choice => 1, :alg=>TSDAE("bdf"; order = 5)),
+    Dict(:prob_choice => 1, :alg=>DFBDF()),
+    Dict(:prob_choice => 1, :alg=>IDA()),
+    Dict(:prob_choice => 2, :alg=>TSImplicit("bdf"; order = 5)),
+    Dict(:prob_choice => 2, :alg=>FBDF()),
+    Dict(:prob_choice => 2, :alg=>TSRosW("ra34pw2")),
+    Dict(:prob_choice => 2, :alg=>ROS34PW2()),
+    Dict(:prob_choice => 2, :alg=>Rodas5P())
+]
+wp = WorkPrecisionSet(petsc_probs, petsc_abstols, petsc_reltols, petsc_setups;
+    save_everystep = false, appxsol = petsc_refs, maxiters = Int(1e5), numruns = 10)
+plot(wp)
+```
+
+Total solve times over a very short span, which include setting up PETSc's objects for
+PETScDiffEq. The methods take different numbers of steps here, so the count is printed next to
+the time:
+
+```julia
+for (name, alg, prob) in [("TSDAE", TSDAE("bdf"; order = 5), daeprob), ("DFBDF", DFBDF(), daeprob),
+        ("TSRosW", TSRosW("ra34pw2"), mmprob), ("ROS34PW2", ROS34PW2(), mmprob)]
+    short = remake(prob, tspan = (0.0, 1e-6))
+    local sol = solve(short, alg, save_everystep = false)
+    tmin = minimum(@elapsed(solve(short, alg, save_everystep = false)) for _ in 1:100)
+    println(rpad(name, 10), round(1e6 * tmin, sigdigits = 3), " µs, ", sol.stats.naccept, " steps")
+end
+```
+
+The PETScDiffEq methods at tighter tolerances (final-time error):
+
+```julia
+petsc_abstols_hi = 1.0 ./ 10.0 .^ (7:12)
+petsc_reltols_hi = 1.0 ./ 10.0 .^ (4:9)
+wp = WorkPrecisionSet(petsc_probs, petsc_abstols_hi, petsc_reltols_hi, petsc_setups;
+    save_everystep = false, appxsol = petsc_refs, maxiters = Int(1e5), numruns = 10)
+plot(wp)
 ```
 
 ```julia, echo = false
