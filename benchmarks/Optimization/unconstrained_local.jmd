@@ -25,6 +25,9 @@ using Optimization, OptimizationIpopt, OptimizationLBFGSB, OptimizationMadNLP,
     ForwardDiff, LinearAlgebra, Statistics, Printf, Logging, Plots,
     SciMLBenchmarkTools
 
+include(joinpath(isdefined(Main, :WEAVE_ARGS) ? WEAVE_ARGS[:folder] : @__DIR__,
+    "reference_tools.jl"))
+
 const AD = Optimization.AutoForwardDiff()
 
 function quiet_call(f)
@@ -43,9 +46,15 @@ end
 ## Problem Definitions
 
 Each problem records its dimension, starting point, optional box bounds, and a verified
-optimal objective value $f^*$. For problems without a simple closed-form minimum
-(`Penalty I`, `2D Minimal Surface`, and `Box-Bounded Broyden Tridiagonal`), we compute
-a tight reference value with high-precision solves at startup.
+optimal objective value $f^*$. The values $f^* = 0$ are exact because the objectives are
+sums of squares with a known zero (for example $x = \mathbf{1}$ for the Rosenbrock, Wood
+and HS38 problems), and the box-bounded Rosenbrock and HS45 optima follow from placing each
+variable at its bound. For problems without such a closed form (`Penalty I`,
+`2D Minimal Surface`, and `Box-Bounded Broyden Tridiagonal`), the reference comes from
+`kkt_reference`: Newton's method in 256-bit `BigFloat` arithmetic on the KKT system of the
+stated active set, validated by `validate_reference` (KKT residual below $10^{-30}$,
+multiplier signs, feasibility and a positive definite reduced Hessian). No solver from the
+comparison contributes to these values.
 
 ```julia
 function ext_rosenbrock(x, p)
@@ -143,30 +152,22 @@ function make_prob(f, x0; lb = nothing, ub = nothing)
            OptimizationProblem(optf, copy(x0); lb = lb, ub = ub)
 end
 
-# Compute tight numerical reference optima where no closed form is used
-function compute_ref_unconstrained(prob)
-    sol_ntr = quiet_call(() -> solve(prob, Optim.NewtonTrustRegion(); abstol = 1.0e-13, reltol = 1.0e-13, maxiters = 5000))
-    sol_lbfgs = quiet_call(() -> solve(prob, Optim.LBFGS(); abstol = 1.0e-13, reltol = 1.0e-13, maxiters = 20000))
-    return min(sol_ntr.objective, sol_lbfgs.objective)
-end
-
-function compute_ref_bounded(prob)
-    sol_lbfgsb = quiet_call(() -> solve(prob, LBFGSB(); abstol = 1.0e-13, reltol = 1.0e-13, maxiters = 5000))
-    sol_ipopt = quiet_call(() -> solve(prob, IpoptOptimizer(); reltol = 1.0e-12, maxiters = 5000))
-    return (
-        fstar = min(sol_lbfgsb.objective, sol_ipopt.objective),
-        active = count(i -> abs(sol_lbfgsb.u[i] - prob.lb[i]) <= 1.0e-6 || abs(sol_lbfgsb.u[i] - prob.ub[i]) <= 1.0e-6, eachindex(sol_lbfgsb.u)),
-    )
-end
-
 prob_pen1_20 = make_prob(penalty1, Float64.(1:20))
-ref_pen1_20 = compute_ref_unconstrained(prob_pen1_20)
-
 prob_ms_64 = make_prob(minimal_surface_2d, zeros(64))
-ref_ms_64 = compute_ref_unconstrained(prob_ms_64)
-
 prob_box_broyden_50 = make_prob(broyden_tridiag, fill(-0.2, 50); lb = fill(-0.5, 50), ub = fill(0.5, 50))
-ref_box_broyden_50 = compute_ref_bounded(prob_box_broyden_50)
+
+reference(prob; kw...) = validate_reference(prob, kkt_reference(prob; kw...))
+
+# All stationary points of Penalty I have equal coordinates c solving
+# 2n c^3 + (a - 1/2) c - a = 0, which has a single positive root near 0.1118.
+ref_pen1_20 = reference(prob_pen1_20; seed = fill(0.11, 20))
+# The area functional is convex, so its stationary point is the global minimum.
+ref_ms_64 = reference(prob_ms_64)
+# Every interior variable sits at the lower bound; only the end variables are free.
+ref_box_broyden_50 = reference(
+    prob_box_broyden_50; seed = fill(-0.5, 50),
+    active_bounds = Dict(i => :lower for i in 2:49),
+)
 
 unconstrained_problems = [
     (name = "ExtRosenbrock (n=20)", prob = make_prob(ext_rosenbrock, x0_rosenbrock(20)), fstar = 0.0, active = 0),
@@ -176,17 +177,33 @@ unconstrained_problems = [
     (name = "Beale (n=2)", prob = make_prob(beale, [1.0, 1.0]), fstar = 0.0, active = 0),
     (name = "HelicalValley (n=3)", prob = make_prob(helical_valley, [-1.0, 0.0, 0.0]), fstar = 0.0, active = 0),
     (name = "Trigonometric (n=20)", prob = make_prob(trigonometric, fill(1.0 / 20, 20)), fstar = 0.0, active = 0),
-    (name = "PenaltyI (n=20)", prob = prob_pen1_20, fstar = ref_pen1_20, active = 0),
+    (name = "PenaltyI (n=20)", prob = prob_pen1_20, fstar = Float64(ref_pen1_20.fstar), active = 0),
     (name = "BroydenTridiag (n=50)", prob = make_prob(broyden_tridiag, fill(-1.0, 50)), fstar = 0.0, active = 0),
-    (name = "MinimalSurface2D (n=64)", prob = prob_ms_64, fstar = ref_ms_64, active = 0),
+    (name = "MinimalSurface2D (n=64)", prob = prob_ms_64, fstar = Float64(ref_ms_64.fstar), active = 0),
 ]
 
 bounded_problems = [
     (name = "BoxExtRosenbrock (n=20)", prob = make_prob(ext_rosenbrock, [isodd(i) ? -1.2 : 0.5 for i in 1:20]; lb = fill(-2.0, 20), ub = fill(0.8, 20)), fstar = 0.4, active = 10),
-    (name = "BoxBroydenTridiag (n=50)", prob = prob_box_broyden_50, fstar = ref_box_broyden_50.fstar, active = ref_box_broyden_50.active),
+    (name = "BoxBroydenTridiag (n=50)", prob = prob_box_broyden_50, fstar = Float64(ref_box_broyden_50.fstar), active = length(ref_box_broyden_50.active_bounds)),
     (name = "HS38 (n=4)", prob = make_prob(hs38, [-3.0, -1.0, -3.0, -1.0]; lb = fill(-10.0, 4), ub = fill(10.0, 4)), fstar = 0.0, active = 0),
     (name = "HS45 (n=5)", prob = make_prob(hs45, [0.5, 1.0, 1.5, 2.0, 2.5]; lb = zeros(5), ub = [1.0, 2.0, 3.0, 4.0, 5.0]), fstar = 1.0, active = 5),
 ]
+
+# The remaining reference values are exact: each objective is nonnegative and vanishes at the
+# stated point, or (box-bounded cases) every variable sits at the bound that minimizes it.
+for (f, x_opt, f_opt) in (
+        (ext_rosenbrock, ones(20), 0.0), (ext_rosenbrock, ones(100), 0.0),
+        (powell_singular, zeros(20), 0.0), (wood, ones(4), 0.0), (beale, [3.0, 0.5], 0.0),
+        (helical_valley, [1.0, 0.0, 0.0], 0.0), (trigonometric, zeros(20), 0.0),
+        (hs38, ones(4), 0.0), (hs45, [1.0, 2.0, 3.0, 4.0, 5.0], 1.0),
+        (ext_rosenbrock, repeat([0.8, 0.64], 10), 0.4),
+    )
+    isapprox(f(x_opt, nothing), f_opt; atol = 1.0e-12) ||
+        error("$f at its stated optimum is $(f(x_opt, nothing)), not $f_opt")
+end
+# Broyden Tridiagonal has a zero residual; Newton on its KKT system reaches it.
+reference(make_prob(broyden_tridiag, fill(-1.0, 50)); seed = fill(-0.8, 50)).fstar < 1.0e-30 ||
+    error("Broyden Tridiagonal has no zero-residual point near the seed")
 ```
 
 Note on `Trigonometric (n=20)`: while $x^* = 0$ gives the global minimum $f^* = 0$, the
@@ -293,7 +310,8 @@ To compare robustness and speed across every problem in each category, we use
 `SciMLBenchmarkTools.benchmark_plan` to automatically discover all compatible loaded
 solvers, then execute each solver once after warm-up with a finite time budget
 (`maxtime = 10.0` seconds, `maxiters = 2000`, target tolerance `1e-6`). A solve counts as
-**successful** when it returns a finite objective with
+**successful** when it returns a successful `retcode` (`SciMLBase.successful_retcode`;
+`MaxIters` and every other failure code count as non-converged) and a finite objective with
 $|f(x) - f^*| \le \max(10^{-4}, 10^{-4} |f^*|)$.
 
 ```julia
@@ -308,6 +326,14 @@ function safe_solve(prob, setup; tol = 1.0e-6, maxiters = 2000, maxtime = 10.0)
     sol = quiet_call(() -> solve(prob, alg; kw...))
     dt = (time_ns() - t0) * 1.0e-9
     return sol, dt
+end
+
+function classify_solution(sol, fstar; gap_tol = 1.0e-4)
+    obj = Float64(sol.objective)
+    finite = isfinite(obj)
+    gap = finite ? abs(obj - fstar) : NaN
+    solved = finite && successful_retcode(sol.retcode) && gap <= max(gap_tol, gap_tol * abs(fstar))
+    return (; solved, finite, gap)
 end
 
 function run_category_sweep(items; tol = 1.0e-6, maxiters = 2000, maxtime = 10.0, gap_tol = 1.0e-4)
@@ -354,19 +380,13 @@ function run_category_sweep(items; tol = 1.0e-6, maxiters = 2000, maxtime = 10.0
                 # Warm-up solve (captures compilation outside timed solve)
                 safe_solve(item.prob, setup; tol = tol, maxiters = maxiters, maxtime = maxtime)
                 sol, dt = safe_solve(item.prob, setup; tol = tol, maxiters = maxiters, maxtime = maxtime)
-                obj = Float64(sol.objective)
-                if isfinite(obj)
-                    gap = abs(obj - item.fstar)
+                outcome = classify_solution(sol, item.fstar; gap_tol)
+                if outcome.finite
                     times[pi, si] = dt
-                    gaps[pi, si] = gap
-                    thresh = max(gap_tol, gap_tol * abs(item.fstar))
-                    solved[pi, si] = gap <= thresh
-                    if !solved[pi, si]
-                        failed[pi, si] = true
-                    end
-                else
-                    failed[pi, si] = true
+                    gaps[pi, si] = outcome.gap
                 end
+                solved[pi, si] = outcome.solved
+                failed[pi, si] = !outcome.solved
             catch
                 failed[pi, si] = true
             end
@@ -473,6 +493,16 @@ end
 ### Unconstrained Suite (10 Problems)
 
 ```julia
+# A solution with the optimal objective counts as solved only with a successful retcode.
+let optimal = (; objective = 0.0, u = ones(4))
+    classify_solution((; optimal..., retcode = ReturnCode.Success), 0.0).solved ||
+        error("a successful optimal solution must count as solved")
+    for code in (ReturnCode.MaxIters, ReturnCode.Failure, ReturnCode.Infeasible)
+        classify_solution((; optimal..., retcode = code), 0.0).solved &&
+            error("a $code solution must not count as solved")
+    end
+end
+
 res_uncon = run_category_sweep(unconstrained_problems; tol = 1.0e-6, maxiters = 2000, maxtime = 10.0, gap_tol = 1.0e-4)
 dolan_more_plot(res_uncon; title = "Dolan-Moré Performance Profile — Unconstrained (10 problems)", max_ratio = 1000.0)
 ```

@@ -32,6 +32,9 @@ using Optimization, OptimizationIpopt, OptimizationLBFGSB, OptimizationMadNLP,
     ForwardDiff, LinearAlgebra, Statistics, Printf, Logging, Plots,
     SciMLBenchmarkTools
 
+include(joinpath(isdefined(Main, :WEAVE_ARGS) ? WEAVE_ARGS[:folder] : @__DIR__,
+    "reference_tools.jl"))
+
 const AD = Optimization.AutoForwardDiff()
 
 function quiet_call(f)
@@ -78,9 +81,8 @@ Notes on specific formulations:
   log-barrier interior-point methods such as `Optim.IPNewton()` start cleanly without
   hitting a boundary singularity (the classic Hock-Schittkowski boundary start
   `[1, 5, 5, 1]` causes `IPNewton` to produce `NaN`). In IEEE Float64, `Ipopt`, `MadNLP`,
-  and `IPNewton` all agree on $f^* \approx 17.01401727$ (within
-  $1.3 \times 10^{-7}$ of the classic rounded literature value `17.014017145179164`);
-  we use the verified solver optimum for tight work-precision gap plots.
+  and `IPNewton` all converge to $f^* \approx 17.0140172892$, which agrees with the
+  published value $17.0140173$ to its printed digits.
 - **Catenary (`n = 20`)**: 10 interior nodes $(x_i, y_i)$ suspended between $(0, 0)$ and
   $(1, 0)$ with 11 fixed segment-length equality constraints of length
   $L_{\mathrm{seg}} = 1.4 / 11$, minimizing discrete gravitational potential energy.
@@ -216,19 +218,67 @@ prob_cat = OptimizationProblem(
     lcons = zeros(CAT_M + 1), ucons = zeros(CAT_M + 1),
 )
 
-# Compute tight reference optima using Ipopt and IPNewton
-ref_hs71_sol = quiet_call(() -> solve(prob_hs71, IPNewton(); g_tol = 1.0e-12, maxiters = 2000))
-ref_cat_sol = quiet_call(() -> solve(prob_cat, IpoptOptimizer(); reltol = 1.0e-12, maxiters = 2000))
+```
+
+## Reference Optima
+
+The reference objective values do not come from any solver in the comparison. Each
+active set is stated explicitly and `kkt_reference` solves the resulting KKT system by
+Newton's method in 256-bit `BigFloat` arithmetic (derivatives from `ForwardDiff`).
+`validate_reference` then requires a KKT residual below $10^{-30}$, the correct sign of
+every inequality and bound multiplier, feasibility of everything held inactive, and a
+positive definite Hessian of the Lagrangian on the tangent space of the active
+constraints. The seeds are the rounded published solutions (the catenary uses its own
+starting chain). The objective of `HS26` is a sum of even powers that vanishes at the
+feasible point $(1, 1, 1)$, so its optimum is exactly $0$. The computed values are also
+compared with the published optima of Hock and Schittkowski (1981) to their printed digits.
+
+```julia
+reference(prob; kw...) = validate_reference(prob, kkt_reference(prob; kw...))
+
+ref_hs71 = reference(prob_hs71; seed = [1.0, 4.743, 3.8211, 1.3794],
+    active_cons = [1, 2], active_bounds = Dict(1 => :lower))
+ref_rs = reference(prob_rs; seed = [0.0, 1.0, 2.0, -1.0], active_cons = [1, 3])
+ref_hs100 = reference(
+    prob_hs100;
+    seed = [2.330499, 1.951372, -0.4775414, 4.365726, -0.624487, 1.038131, 1.594227],
+    active_cons = [1, 4],
+)
+ref_hs77 = reference(
+    prob_hs77; seed = [1.166172, 1.182111, 1.380257, 1.506036, 0.6109203],
+    active_cons = [1, 2],
+)
+ref_hs78 = reference(
+    prob_hs78; seed = [-1.717143, 1.595709, 1.827247, -0.7636413, -0.7636439],
+    active_cons = [1, 2, 3],
+)
+ref_hs80 = reference(
+    prob_hs80; seed = [-1.717143, 1.595709, 1.827247, -0.7636413, -0.7636439],
+    active_cons = [1, 2, 3],
+)
+ref_cat = reference(prob_cat; active_cons = collect(1:(CAT_M + 1)))
+
+for (ref, published) in (
+        (ref_hs71, 17.0140173), (ref_rs, -44.0), (ref_hs100, 680.6300573),
+        (ref_hs77, 0.2415051288), (ref_hs78, -2.91970041), (ref_hs80, 0.0539498478),
+    )
+    abs(Float64(ref.fstar) - published) <= 1.0e-7 * max(1.0, abs(published)) ||
+        error("reference $(Float64(ref.fstar)) disagrees with published value $published")
+end
+abs(Float64(ref_hs71.fstar) - 17.014017289156302) < 1.0e-12 ||
+    error("HS71 reference moved: $(Float64(ref_hs71.fstar))")
+max_violation(prob_hs26, ones(3)) <= 1.0e-12 && hs26_f(ones(3), nothing) == 0.0 ||
+    error("HS26 optimum (1, 1, 1) is not feasible with zero objective")
 
 constrained_problems = [
-    (name = "HS71 (n=4)", prob = prob_hs71, fstar = ref_hs71_sol.objective, lit_fstar = 17.014017145179164),
-    (name = "RosenSuzuki (n=4)", prob = prob_rs, fstar = -44.0, lit_fstar = -44.0),
-    (name = "HS100 (n=7)", prob = prob_hs100, fstar = 680.630057374402, lit_fstar = 680.630057374402),
-    (name = "HS77 (n=5)", prob = prob_hs77, fstar = 0.2415051287901787, lit_fstar = 0.2415051288),
-    (name = "HS78 (n=5)", prob = prob_hs78, fstar = -2.919700408969661, lit_fstar = -2.91970041),
-    (name = "HS80 (n=5)", prob = prob_hs80, fstar = 0.05394984777027198, lit_fstar = 0.0539498478),
-    (name = "HS26 (n=3)", prob = prob_hs26, fstar = 0.0, lit_fstar = 0.0),
-    (name = "Catenary (n=20)", prob = prob_cat, fstar = ref_cat_sol.objective, lit_fstar = ref_cat_sol.objective),
+    (name = "HS71 (n=4)", prob = prob_hs71, fstar = Float64(ref_hs71.fstar)),
+    (name = "RosenSuzuki (n=4)", prob = prob_rs, fstar = Float64(ref_rs.fstar)),
+    (name = "HS100 (n=7)", prob = prob_hs100, fstar = Float64(ref_hs100.fstar)),
+    (name = "HS77 (n=5)", prob = prob_hs77, fstar = Float64(ref_hs77.fstar)),
+    (name = "HS78 (n=5)", prob = prob_hs78, fstar = Float64(ref_hs78.fstar)),
+    (name = "HS80 (n=5)", prob = prob_hs80, fstar = Float64(ref_hs80.fstar)),
+    (name = "HS26 (n=3)", prob = prob_hs26, fstar = 0.0),
+    (name = "Catenary (n=20)", prob = prob_cat, fstar = Float64(ref_cat.fstar)),
 ]
 ```
 
@@ -252,12 +302,13 @@ Verify the solved hanging chain geometry against its initial guess:
 ```julia
 xs_0 = vcat(0.0, cat_x0[1:2:end], 1.0)
 ys_0 = vcat(0.0, cat_x0[2:2:end], 0.0)
-xs_s = vcat(0.0, ref_cat_sol.u[1:2:end], 1.0)
-ys_s = vcat(0.0, ref_cat_sol.u[2:2:end], 0.0)
+cat_x_ref = Float64.(ref_cat.x)
+xs_s = vcat(0.0, cat_x_ref[1:2:end], 1.0)
+ys_s = vcat(0.0, cat_x_ref[2:2:end], 0.0)
 plot(xs_0, ys_0; label = "Initial guess", linestyle = :dash, marker = :circle,
     xlabel = "x", ylabel = "y", title = "Catenary (n=20) Reference Solution",
     aspect_ratio = :equal, legend = :bottomleft, size = (640, 380))
-plot!(xs_s, ys_s; label = "Ipopt optimum", linewidth = 2, marker = :diamond)
+plot!(xs_s, ys_s; label = "Reference optimum", linewidth = 2, marker = :diamond)
 ```
 
 ## Work-Precision Showcases
@@ -333,7 +384,9 @@ Base.Text(report_summary_markdown(report_cat))
 Across all 8 constrained problems, we use `SciMLBenchmarkTools.benchmark_plan` to
 discover all compatible loaded solvers automatically and run each solver after warm-up
 with a finite time budget (`maxtime = 15.0` seconds, `maxiters = 1500`, tolerance `1e-6`).
-A solve counts as **successful** when it returns a finite objective satisfying both:
+A solve counts as **successful** when it returns a successful `retcode`
+(`SciMLBase.successful_retcode`; `MaxIters` and every other failure code count as
+non-converged) and a finite objective satisfying both:
 
 - Optimality: $|f(x) - f^*| \le \max(10^{-3}, 10^{-3} |f^*|)$
 - Feasibility: maximum bound and constraint violation $\le 10^{-5}$
@@ -350,6 +403,16 @@ function safe_solve(prob, setup; tol = 1.0e-6, maxiters = 1500, maxtime = 15.0)
     sol = quiet_call(() -> solve(prob, alg; kw...))
     dt = (time_ns() - t0) * 1.0e-9
     return sol, dt
+end
+
+function classify_solution(prob, sol, fstar; gap_tol = 1.0e-3, feas_tol = 1.0e-5)
+    obj = Float64(sol.objective)
+    finite = isfinite(obj) && all(isfinite, sol.u)
+    gap = finite ? abs(obj - fstar) : NaN
+    viol = finite ? max_violation(prob, sol.u) : NaN
+    solved = finite && successful_retcode(sol.retcode) &&
+        gap <= max(gap_tol, gap_tol * abs(fstar)) && viol <= feas_tol
+    return (; solved, finite, gap, viol)
 end
 
 function run_constrained_sweep(items; tol = 1.0e-6, maxiters = 1500, maxtime = 15.0, gap_tol = 1.0e-3, feas_tol = 1.0e-5)
@@ -396,21 +459,14 @@ function run_constrained_sweep(items; tol = 1.0e-6, maxiters = 1500, maxtime = 1
                 # Warm-up solve
                 safe_solve(item.prob, setup; tol = tol, maxiters = maxiters, maxtime = maxtime)
                 sol, dt = safe_solve(item.prob, setup; tol = tol, maxiters = maxiters, maxtime = maxtime)
-                obj = Float64(sol.objective)
-                if isfinite(obj) && all(isfinite, sol.u)
-                    gap = abs(obj - item.fstar)
-                    viol = max_violation(item.prob, sol.u)
+                outcome = classify_solution(item.prob, sol, item.fstar; gap_tol, feas_tol)
+                if outcome.finite
                     times[pi, si] = dt
-                    gaps[pi, si] = gap
-                    viols[pi, si] = viol
-                    thresh = max(gap_tol, gap_tol * abs(item.fstar))
-                    solved[pi, si] = (gap <= thresh) && (viol <= feas_tol)
-                    if !solved[pi, si]
-                        failed[pi, si] = true
-                    end
-                else
-                    failed[pi, si] = true
+                    gaps[pi, si] = outcome.gap
+                    viols[pi, si] = outcome.viol
                 end
+                solved[pi, si] = outcome.solved
+                failed[pi, si] = !outcome.solved
             catch
                 failed[pi, si] = true
             end
@@ -512,6 +568,16 @@ function constrained_scoreboard_markdown(res; title::String)
             r.name, r.solved, r.applicable, r.rate, t_str, g_str, v_str, r.failed)
     end
     return String(take!(io))
+end
+
+# A feasible point with the optimal objective counts as solved only with a successful retcode.
+let x_opt = ones(3), optimal = (; objective = 0.0, u = x_opt)
+    classify_solution(prob_hs26, (; optimal..., retcode = ReturnCode.Success), 0.0).solved ||
+        error("a successful optimal solution must count as solved")
+    for code in (ReturnCode.MaxIters, ReturnCode.Failure, ReturnCode.Infeasible)
+        classify_solution(prob_hs26, (; optimal..., retcode = code), 0.0).solved &&
+            error("a $code solution must not count as solved")
+    end
 end
 
 res_cons = run_constrained_sweep(constrained_problems; tol = 1.0e-6, maxiters = 1500, maxtime = 15.0, gap_tol = 1.0e-3, feas_tol = 1.0e-5)
