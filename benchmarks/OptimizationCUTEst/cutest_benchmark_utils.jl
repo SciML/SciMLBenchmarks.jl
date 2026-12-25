@@ -25,7 +25,6 @@ using OptimizationNLopt
 using OptimizationNLopt: NLopt
 using OptimizationMadNLP
 using MadNLP
-using OptimizationPRIMA
 using OptimizationPolyalgorithms
 using SciMLBenchmarkTools
 
@@ -203,7 +202,7 @@ function _synthetic_probe_problem(spec)
     grad(G, u, p) = (G .= 2 .* u)
     hess(H, u, p) = (H .= [2.0 0.0; 0.0 2.0])
     needs_cons = :constrained_only in spec.tags ||
-        spec.id in (:nlopt_ld_slsqp, :nlopt_auglag_lbfgs, :prima_cobyla, :prima_lincoa)
+        spec.id in (:nlopt_ld_slsqp, :nlopt_auglag_lbfgs)
     needs_bounds = needs_cons ||
         spec.id in (:nlopt_gn_crs2_lm, :nlopt_gn_direct, :nlopt_gn_esch, :optim_samin)
     if needs_cons
@@ -322,8 +321,8 @@ function solver_category_skip_reason(solver_name, meta)
         return "LBFGSB supports box bounds only and ignores general constraints"
     end
     # OptimizationNLPModels does not supply constraint Hessians (cons_h), which IPNewton
-    # and OptimizationPRIMA's linear/nonlinear constraint detection call when ncon > 0.
-    if spec.id in (:optim_ipnewton, :prima_cobyla, :prima_lincoa) && meta.ncon > 0
+    # calls when ncon > 0.
+    if spec.id == :optim_ipnewton && meta.ncon > 0
         return "requires constraint Hessians (cons_h) not supplied by OptimizationNLPModels"
     end
     # Optim.Fminbox rejects Newton/trust-region inner optimizers on box-bounded problems.
@@ -481,12 +480,7 @@ compile_ns(t) = t isa Tuple ? first(t) : t
 compile_seconds_since(before) = (compile_ns(Base.cumulative_compile_time_ns()) - compile_ns(before)) / 1.0e9
 
 function solve_once(prob, solver_name; maxtime = SOLVE_TIMEOUT_SECONDS)
-    spec = solver_spec(solver_name)
     alg = optimizer_from_name(solver_name; maxtime)
-    if spec.provider == :prima
-        # OptimizationPRIMA rejects maxtime, abstol, and reltol; hard worker timeout applies.
-        return solve(prob, alg; maxiters = SOLVE_MAXITERS)
-    end
     return solve(
         prob, alg;
         maxiters = SOLVE_MAXITERS,
@@ -717,7 +711,7 @@ end
 function warmup_problem_for(solver_name)
     spec = solver_spec(solver_name)
     if :constrained_only in spec.tags ||
-            spec.id in (:nlopt_ld_slsqp, :nlopt_auglag_lbfgs, :prima_cobyla, :prima_lincoa)
+            spec.id in (:nlopt_ld_slsqp, :nlopt_auglag_lbfgs)
         return WARMUP_CONSTRAINED_PROBLEM
     elseif spec.id in (:nlopt_gn_crs2_lm, :nlopt_gn_direct, :nlopt_gn_esch, :optim_samin)
         return WARMUP_BOX_BOUNDED_PROBLEM
@@ -1009,161 +1003,9 @@ function synthetic_solve_row(
     )
 end
 
-const PRIMA_WORKER_PROC = Ref{Union{Nothing, Base.Process}}(nothing)
-const PRIMA_WORKER_IN = Ref{Union{Nothing, IO}}(nothing)
-const PRIMA_WORKER_OUT = Ref{Union{Nothing, IO}}(nothing)
-const PRIMA_WORKER_PGID = Ref{Int}(0)
-const PRIMA_WORKER_WATCHDOG = Ref{Union{Nothing, IO}}(nothing)
-
-const PRIMA_WORKER_SCRIPT = raw"""
-using Serialization
-using CUTEst
-using LinearAlgebra
-BLAS.set_num_threads(parse(Int, ARGS[2]))
-pid = getpid()
-if ccall(:getpgrp, Cint, ()) != pid
-    rc = ccall(:setpgid, Cint, (Cint, Cint), 0, 0)
-    systemerror("setpgid", rc != 0)
-end
-include(ARGS[1])
-# Protocol: send lines on stdout using a dedicated FD copy so solver stdout cannot corrupt IPC.
-proto_fd = ccall(:dup, Cint, (Cint,), 1)
-redirect_stdout(stderr)
-proto_out = fdio(proto_fd, true)
-serialize(proto_out, (:ready, Int(pid)))
-flush(proto_out)
-while !eof(stdin)
-    req = deserialize(stdin)
-    req === :quit && break
-    problem_name, solver_name, maxtime = req
-    res = run_single_solve(problem_name, solver_name; maxtime)
-    serialize(proto_out, (:result, res))
-    flush(proto_out)
-end
-"""
-
-function kill_prima_worker()
-    pgid = PRIMA_WORKER_PGID[]
-    proc = PRIMA_WORKER_PROC[]
-    io_in = PRIMA_WORKER_IN[]
-    io_out = PRIMA_WORKER_OUT[]
-    wd = PRIMA_WORKER_WATCHDOG[]
-    if io_in !== nothing
-        try
-            close(io_in)
-        catch end
-    end
-    if io_out !== nothing
-        try
-            close(io_out)
-        catch end
-    end
-    if pgid > 1
-        kill_process_group(pgid)
-        timedwait(() -> !process_group_alive(pgid), 10.0; pollint = 0.05)
-    end
-    if proc !== nothing
-        try
-            wait(proc)
-        catch end
-    end
-    if wd !== nothing
-        try
-            close(wd); wait(wd)
-        catch end
-    end
-    PRIMA_WORKER_PROC[] = nothing
-    PRIMA_WORKER_IN[] = nothing
-    PRIMA_WORKER_OUT[] = nothing
-    PRIMA_WORKER_PGID[] = 0
-    PRIMA_WORKER_WATCHDOG[] = nothing
-    filter!(s -> solver_spec(s).provider != :prima, WARMED_SOLVERS)
-    return nothing
-end
-
-function ensure_prima_worker()
-    proc = PRIMA_WORKER_PROC[]
-    if proc !== nothing && process_running(proc)
-        return true
-    end
-    kill_prima_worker()
-    started = time()
-    blas_threads = BLAS.get_num_threads()
-    in_pipe = Pipe()
-    out_pipe = Pipe()
-    cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) --threads=$(Threads.nthreads()) -e $PRIMA_WORKER_SCRIPT $HARNESS_FILE $blas_threads`
-    proc = run(pipeline(detach(cmd); stdin = in_pipe, stdout = out_pipe, stderr = stderr); wait = false)
-    close(in_pipe.out)
-    close(out_pipe.in)
-    PRIMA_WORKER_PROC[] = proc
-    PRIMA_WORKER_IN[] = in_pipe.in
-    PRIMA_WORKER_OUT[] = out_pipe.out
-    ready_task = @async Serialization.deserialize(out_pipe.out)
-    deadline = BENCHMARK_WORKER_STARTUP_TIMEOUT_SECONDS
-    if timedwait(() -> istaskdone(ready_task), deadline; pollint = 0.1) !== :ok
-        kill_prima_worker()
-        error("PRIMA root-task worker did not initialize within $(deadline)s")
-    end
-    tag, pgid = fetch(ready_task)
-    tag === :ready || (kill_prima_worker(); error("Unexpected PRIMA worker handshake: $tag"))
-    PRIMA_WORKER_PGID[] = pgid
-    PRIMA_WORKER_WATCHDOG[] = start_worker_watchdog(pgid)
-    @printf("PRIMA root-task worker ready (pgid %d, startup %.1fs)\n", pgid, time() - started)
-    return true
-end
-
-function run_single_solve_prima_guarded(
-        problem_name, solver_name; maxtime = SOLVE_TIMEOUT_SECONDS
-    )
-    deadline = hard_timeout_seconds(maxtime)
-    started = time()
-    try
-        ensure_prima_worker()
-        io_in = PRIMA_WORKER_IN[]
-        io_out = PRIMA_WORKER_OUT[]
-        Serialization.serialize(io_in, (problem_name, solver_name, Float64(maxtime)))
-        flush(io_in)
-        waiter = @async Serialization.deserialize(io_out)
-        wait_status = try
-            timedwait(() -> istaskdone(waiter), deadline; pollint = 0.5)
-        catch err
-            err isa InterruptException && kill_prima_worker()
-            rethrow()
-        end
-        if wait_status === :timed_out
-            println(
-                " HARD TIMEOUT: no result after $(deadline)s, killing PRIMA worker " *
-                    "(a fresh worker is started for the next solve)"
-            )
-            kill_prima_worker()
-            return synthetic_solve_row(
-                problem_name, solver_name;
-                secs = deadline, retcode = "HARD_TIMEOUT", status = "TIMEOUT",
-            )
-        end
-        tag, row = fetch(waiter)
-        tag === :result || error("Unexpected PRIMA worker reply: $tag")
-        return row
-    catch err
-        kill_prima_worker()
-        err isa InterruptException && rethrow()
-        bt = catch_backtrace()
-        print_exception(
-            "PRIMA worker failed on $problem_name with $solver_name", err, bt
-        )
-        return synthetic_solve_row(
-            problem_name, solver_name;
-            secs = time() - started, retcode = "WORKER_FAILED", status = "FAILED",
-        )
-    end
-end
-
 function run_single_solve_guarded(
         problem_name, solver_name; maxtime = SOLVE_TIMEOUT_SECONDS
     )
-    if solver_spec(solver_name).provider == :prima
-        return run_single_solve_prima_guarded(problem_name, solver_name; maxtime)
-    end
     worker = ensure_benchmark_worker()
     deadline = hard_timeout_seconds(maxtime)
     started = time()
@@ -1614,5 +1456,3 @@ function plot_work_precision(results, title; metric = :obj_gap, floor = 1.0e-16)
 
     return display(work_precision_plot)
 end
-
-atexit(kill_prima_worker)

@@ -39,6 +39,16 @@ run_single_solve_guarded("ROSENBR", "LBFGS"; maxtime = 600.0)
 
 try
     @testset "CUTEst worker harness" begin
+        @testset "Harness loads and catalog discovery omits PRIMA" begin
+            @test isdefined(@__MODULE__, :discover_solvers)
+            names = discover_solvers(
+                WARMUP_UNCONSTRAINED_PROBLEM;
+                include_derivative_free = true, print_summary = false,
+            )
+            @test !isempty(names)
+            @test all(n -> solver_spec(n).provider != :prima, names)
+        end
+
         @testset "Worker startup from a document module" begin
             worker = ensure_benchmark_worker()
             @test worker > 1
