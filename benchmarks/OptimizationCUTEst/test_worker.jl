@@ -39,6 +39,16 @@ run_single_solve_guarded("ROSENBR", "LBFGS"; maxtime = 600.0)
 
 try
     @testset "CUTEst worker harness" begin
+        @testset "Harness loads and catalog discovery omits PRIMA" begin
+            @test isdefined(@__MODULE__, :discover_solvers)
+            names = discover_solvers(
+                WARMUP_UNCONSTRAINED_PROBLEM;
+                include_derivative_free = true, print_summary = false,
+            )
+            @test !isempty(names)
+            @test all(n -> solver_spec(n).provider != :prima, names)
+        end
+
         @testset "Worker startup from a document module" begin
             worker = ensure_benchmark_worker()
             @test worker > 1
@@ -111,10 +121,10 @@ try
             rows = warmup_solvers(["LBFGS"]; problem = "ROSENBR", hard_timeout = true)
             @test nrow(rows) == 1 && only(rows.status) == "OK"
             @test solver_warmed_here("LBFGS")
-            rows = warmup_solvers(["NLopt-SLSQP"]; hard_timeout = true)
+            rows = warmup_solvers(["NLopt LD_SLSQP"]; hard_timeout = true)
             @test rows.status == ["SKIPPED"]
-            @test !solver_warmed_here("NLopt-SLSQP")
-            @test nrow(warmup_solvers(["NLopt-SLSQP"]; hard_timeout = true)) == 0
+            @test !solver_warmed_here("NLopt LD_SLSQP")
+            @test nrow(warmup_solvers(["NLopt LD_SLSQP"]; hard_timeout = true)) == 0
             @test BENCHMARK_WORKER[] == worker
         end
 
