@@ -226,6 +226,197 @@ What this does *not* show: changed-sparsity-pattern updates (a rebuild, by desig
 and multi-threaded interactions. Problem sizes are fixed per family; the size
 dependence of these ratios is covered by the SparseDirect document's sweep.
 
+## Shifted Dense Systems: `LHLFactorization` vs Dense LU
+
+Implicit ODE solvers and resolvent sweeps repeatedly solve `(J - I/γ) u = b`
+for a fixed dense nonsymmetric Jacobian `J` and a sequence of scalar shifts `γ`.
+Unlike `new-b` or `new-A` updates above, changing only `γ` lets
+`LHLFactorization()` pay one `O(n³)` Hessenberg similarity reduction upfront
+and then `O(n²)` work per additional shift through a `WOperator` and
+`update_gamma!`. Here we compare cached `LHLFactorization()` (default
+`refine = 1`) against cached `LUFactorization()` (reusing a preallocated matrix
+buffer `Wbuf` updated in place as `J - I/γ`) on the exact same seeded
+nonsymmetric dense Jacobians, shifts `γs`, and right-hand sides `bs`, using
+one BLAS thread to match single-threaded LAPACK and avoid oversubscription
+noise. Upstream single-threaded measurements in LinearSolve's shifted-system
+tutorial serve as hypotheses to test here rather than assumed results.
+
+```julia
+using Statistics: median
+
+const WOperator = LinearSolve.SciMLOperators.WOperator
+
+function shift_dense!(W, J, γ)
+    copyto!(W, J)
+    s = inv(γ)
+    @inbounds for i in axes(W, 1)
+        W[i, i] -= s
+    end
+    return W
+end
+
+function run_lhl_cumulative!(cum, J, γs, bs)
+    t0 = time_ns()
+    W = WOperator{true}(I, γs[1], J, similar(bs[1]))
+    cache = init(LinearProblem(W, bs[1]), LHLFactorization())
+    u = solve!(cache).u
+    cum[1] = (time_ns() - t0) * 1e-9
+    for k in 2:length(γs)
+        update_gamma!(cache, γs[k])
+        cache.b = bs[k]
+        u = solve!(cache).u
+        cum[k] = (time_ns() - t0) * 1e-9
+    end
+    return u
+end
+
+function run_lu_cumulative!(cum, J, Wbuf, γs, bs)
+    t0 = time_ns()
+    shift_dense!(Wbuf, J, γs[1])
+    cache = init(LinearProblem(Wbuf, bs[1]), LUFactorization())
+    u = solve!(cache).u
+    cum[1] = (time_ns() - t0) * 1e-9
+    for k in 2:length(γs)
+        shift_dense!(Wbuf, J, γs[k])
+        cache.A = Wbuf
+        cache.b = bs[k]
+        u = solve!(cache).u
+        cum[k] = (time_ns() - t0) * 1e-9
+    end
+    return u
+end
+
+function bench_shifted_crossover(n; short_k = 3, long_k = 20, trials = 25)
+    rng = MersenneTwister(1980 + n)
+    J = randn(rng, n, n) - 20I
+    @assert J != J' "expected nonsymmetric Jacobian"
+    J_ref = copy(J)
+    γs = collect(range(0.01, 0.05, length = long_k))
+    bs = [randn(rng, n) for _ in 1:long_k]
+    Wbuf = similar(J)
+
+    # Verify every shift solution against the exact J - I/γ system.
+    Wop = WOperator{true}(I, γs[1], J, similar(bs[1]))
+    clhl = init(LinearProblem(Wop, bs[1]), LHLFactorization())
+    shift_dense!(Wbuf, J, γs[1])
+    clu = init(LinearProblem(Wbuf, bs[1]), LUFactorization())
+    max_r_lhl = 0.0
+    max_r_lu = 0.0
+    for k in 1:long_k
+        if k > 1
+            update_gamma!(clhl, γs[k])
+            clhl.b = bs[k]
+            shift_dense!(Wbuf, J, γs[k])
+            clu.A = Wbuf
+            clu.b = bs[k]
+        end
+        u_lhl = solve!(clhl).u
+        u_lu = solve!(clu).u
+        A_exact = J_ref - I / γs[k]
+        max_r_lhl = max(max_r_lhl, norm(A_exact * u_lhl - bs[k]) / norm(bs[k]))
+        max_r_lu = max(max_r_lu, norm(A_exact * u_lu - bs[k]) / norm(bs[k]))
+    end
+    @assert J == J_ref "LHLFactorization mutated the caller's Jacobian J"
+    @assert max_r_lhl < 1e-8 && max_r_lu < 1e-8 "shifted residual check failed at n=$n: LHL=$max_r_lhl LU=$max_r_lu"
+
+    # Warm up before timing.
+    cum_tmp = zeros(long_k)
+    run_lhl_cumulative!(cum_tmp, J, γs, bs)
+    run_lu_cumulative!(cum_tmp, J, Wbuf, γs, bs)
+
+    # Elementwise median across trials preserves monotonicity, keeps init/step/total
+    # on one consistent measurement path, and dampens OS jitter.
+    lhl_trials = Matrix{Float64}(undef, long_k, trials)
+    lu_trials = Matrix{Float64}(undef, long_k, trials)
+    for t in 1:trials
+        run_lhl_cumulative!(view(lhl_trials, :, t), J, γs, bs)
+        run_lu_cumulative!(view(lu_trials, :, t), J, Wbuf, γs, bs)
+    end
+    cum_lhl = [median(view(lhl_trials, k, :)) for k in 1:long_k]
+    cum_lu = [median(view(lu_trials, k, :)) for k in 1:long_k]
+    breakeven = findfirst(k -> cum_lhl[k] < cum_lu[k], 1:long_k)
+
+    return (;
+        n,
+        t_lhl_init = cum_lhl[1],
+        t_lu_init = cum_lu[1],
+        t_lhl_step = (cum_lhl[long_k] - cum_lhl[1]) / (long_k - 1),
+        t_lu_step = (cum_lu[long_k] - cum_lu[1]) / (long_k - 1),
+        t_lhl_short = cum_lhl[short_k],
+        t_lu_short = cum_lu[short_k],
+        t_lhl_long = cum_lhl[long_k],
+        t_lu_long = cum_lu[long_k],
+        cum_lhl,
+        cum_lu,
+        breakeven,
+        max_r_lhl,
+        max_r_lu,
+    )
+end
+
+const SHIFT_SIZES = [16, 32, 64, 128, 256, 512]
+const SHORT_SHIFTS = 3
+const LONG_SHIFTS = 20
+
+prev_blas_threads = BLAS.get_num_threads()
+shift_results = try
+    BLAS.set_num_threads(1)
+    [bench_shifted_crossover(n; short_k = SHORT_SHIFTS, long_k = LONG_SHIFTS,
+                             trials = n >= 512 ? 15 : 25)
+     for n in SHIFT_SIZES]
+finally
+    BLAS.set_num_threads(prev_blas_threads)
+end
+```
+
+```julia; wrap = false
+println("Shifted-system settings: Julia threads = $(Threads.nthreads()), BLAS threads = 1 (restored to $(prev_blas_threads)), LHL_DEFAULT_MIN_SIZE = $(LinearSolve.LHL_DEFAULT_MIN_SIZE)")
+println()
+@printf("  n | LHL init (s) | LU init (s) | LHL/shift (s) | LU/shift (s) | k=%d LHL (s) | k=%d LU (s) | k=%d LHL (s) | k=%d LU (s) |  k* | max res LHL | max res LU\n",
+    SHORT_SHIFTS, SHORT_SHIFTS, LONG_SHIFTS, LONG_SHIFTS)
+println("----+--------------+-------------+---------------+--------------+-------------+------------+--------------+-------------+-----+-------------+-----------")
+for r in shift_results
+    be_str = r.breakeven === nothing ? ">$(LONG_SHIFTS)" : string(r.breakeven)
+    @printf("%3d | %12.3g | %11.3g | %13.3g | %12.3g | %11.3g | %10.3g | %12.3g | %11.3g | %3s | %11.2e | %10.2e\n",
+        r.n, r.t_lhl_init, r.t_lu_init, r.t_lhl_step, r.t_lu_step,
+        r.t_lhl_short, r.t_lu_short, r.t_lhl_long, r.t_lu_long,
+        be_str, r.max_r_lhl, r.max_r_lu)
+end
+```
+
+```julia
+rep_sizes = (32, 128, 512)
+ks = 1:LONG_SHIFTS
+p_cum = plot(; xlabel = "number of shifts (k)", ylabel = "cumulative time / s (log)",
+    title = "Cumulative shifted-system solve time", yscale = :log10, legend = :topleft)
+colors = (:steelblue, :darkorange, :seagreen)
+for (col, sz) in zip(colors, rep_sizes)
+    r = only(filter(x -> x.n == sz, shift_results))
+    plot!(p_cum, ks, r.cum_lhl; color = col, lw = 2, label = "LHL n=$sz")
+    plot!(p_cum, ks, r.cum_lu; color = col, lw = 2, ls = :dash, label = "LU n=$sz")
+end
+
+ns_shift = [r.n for r in shift_results]
+init_ratio = [r.t_lhl_init / r.t_lu_init for r in shift_results]
+step_speedup = [r.t_lu_step / r.t_lhl_step for r in shift_results]
+p_ratio = plot(ns_shift, step_speedup; marker = :circle, lw = 2, color = :seagreen,
+    xscale = :log2, xticks = (ns_shift, string.(ns_shift)),
+    xlabel = "matrix size n", ylabel = "ratio",
+    title = "Init overhead vs per-shift speedup", label = "LU/LHL per shift",
+    legend = :topleft)
+plot!(p_ratio, ns_shift, init_ratio; marker = :square, lw = 2, color = :firebrick,
+    label = "LHL/LU init")
+plot(p_cum, p_ratio; layout = (1, 2), size = (960, 380))
+```
+
+Note on reading these ratios: `LHLFactorization()` here uses its default
+`refine = 1` and solves against a fresh `b` at every shift, so the per-shift
+column includes both the Hessenberg re-shift and the refined solve rather than
+just the raw re-shift kernel. The `k*` column reports the first shift count in
+`1:20` where the median cumulative `LHLFactorization()` time drops below
+cached `LUFactorization()`; for shift sequences shorter than `k*`, cached
+dense LU remains faster.
+
 ## Declarative Work-Precision & Cache Reuse
 
 The sections below run `SciMLBenchmarkTools.autobenchmark` with
