@@ -11,32 +11,26 @@ Optimization.jl interface using `OptimizationNLPModels`. The problem class is se
 `CUTEst.select_sif_problems(contype = "unc")`, i.e. problems with no constraints and no
 variable bounds.
 
-All four CUTEst pages in this folder (`CUTEst_unconstrained`, `CUTEst_bounded`,
-`CUTEst_unbounded`, `CUTEst_quadratic`) share the harness in `cutest_benchmark_utils.jl`,
-which defines the selection constants, the solver constructors, the run loop, and the
-summary and plotting helpers. The prose below describes the harness as it stands on this
-page; refinements to the solver sets, solution-quality metrics, performance profiles,
-problem selection, and timing methodology are tracked in
-[SciMLBenchmarks#1857](https://github.com/SciML/SciMLBenchmarks.jl/issues/1857).
+All five CUTEst pages in this folder (`CUTEst_unconstrained`, `CUTEst_box_bounded`,
+`CUTEst_bounded`, `CUTEst_unbounded`, `CUTEst_quadratic`) share the harness in
+`cutest_benchmark_utils.jl`, which discovers applicable solvers via
+`SciMLBenchmarkTools.default_catalog()` / `benchmark_plan(..., LocalOptimization(...))`
+and provides the guarded `Distributed` worker runner, warm-up, stratified problem
+selection, solution-quality verification, Dolan–Moré performance profiles, and
+work-precision plots.
 
 This page supersedes the former `CUTEst_safe_solvers.jmd`, which was removed in
-[#1594](https://github.com/SciML/SciMLBenchmarks.jl/pull/1594). That page ran the same
-`contype = "unc"` problem set with a three-solver subset (`LBFGS`, `ConjugateGradient`,
-`NelderMead`) of the solvers used here and a copy of the run loop, so it duplicated this
-page with less coverage and was dropped when the pages were consolidated onto the shared
-harness.
+[#1594](https://github.com/SciML/SciMLBenchmarks.jl/pull/1594).
 
 ## Setup
 
-Solvers are grouped by class. Local convergence-based methods (quasi-Newton `LBFGS`,
-`BFGS`, NLopt `LD_LBFGS`; `ConjugateGradient`; `Newton` and `NewtonTrustRegion` using the
-NLPModels Hessian; derivative-free `NelderMead` and NLopt `LN_BOBYQA`) report success
-through their return code. The global heuristics `SimulatedAnnealing` and `ParticleSwarm`
-run until `maxiters` and the Optimisers.jl rule `Adam` takes exactly `maxiters` gradient
-steps; neither signals convergence, so they are summarized separately with completion
-rate and time only and are excluded from the success-rate plot. Every solve on this page
-is capped at `unconstrained_timeout_seconds`, which is tighter than the shared default so
-that the larger solver set keeps a bounded worst-case runtime.
+Solvers are discovered from the `SciMLBenchmarkTools` catalog and grouped by class.
+Local convergence-based methods (quasi-Newton, conjugate gradient, Newton, derivative-free,
+interior point, sequential quadratic, augmented Lagrangian, and polyalgorithmic solvers)
+report convergence through their return code. Global heuristics and fixed-budget
+Optimisers.jl rules run until `maxiters` without signaling convergence, so they are
+summarized separately with completion rate and time only and are excluded from the
+success-rate plot. Every solve on this page is capped at `unconstrained_timeout_seconds`.
 
 ```julia
 ENV["GKSwstype"] = "100"
@@ -56,10 +50,10 @@ include(joinpath(isdefined(Main, :WEAVE_ARGS) ? WEAVE_ARGS[:folder] : @__DIR__,
 ## Problem selection
 
 `select_safe_problems` sorts candidate names, filters the measured skip map and size limits,
-then selects up to `max_problems` across the 1–10, 11–100, and 101–`max_var` variable
-buckets. It samples each name-sorted bucket evenly, redistributing quotas when a bucket has
-fewer candidates. Size strata come from CUTEst's public selection filters. The selected
-and eligible counts are printed per bucket. This page sets `max_con = 0` because its
+then selects up to `MAX_PROBLEMS_PER_CATEGORY` across the 1–10, 11–100, and 101–`MAX_NVAR`
+variable buckets. It samples each name-sorted bucket evenly, redistributing quotas when a
+bucket has fewer candidates. Size strata come from CUTEst's public selection filters. The
+selected and eligible counts are printed per bucket. This page sets `max_con = 0` because its
 problems are unconstrained.
 
 ```julia
@@ -97,42 +91,49 @@ end
 
 ## Solvers
 
-`UNCONSTRAINED_SOLVERS` lists eleven algorithms spanning Optim.jl
-(`LBFGS`, `BFGS`, `ConjugateGradient`, `Newton`, `NewtonTrustRegion`, `NelderMead`,
-`SimulatedAnnealing`, `ParticleSwarm`), NLopt (`LD_LBFGS`, `LN_BOBYQA`), and Optimisers.jl
-(`Adam`). Each is constructed with its default options. Gradients (and Hessians for the
-Newton class) come from the NLPModels interface, so derivative-based methods use CUTEst's
-analytic derivatives rather than finite differences. `Adam` is the exception: the
-Optimisers path needs an `fg` closure, which `build_problem` supplies from
-`NLPModels.objgrad!` for that class only. Every solve is called with
-`maxiters = SOLVE_MAXITERS` and `maxtime = unconstrained_timeout_seconds` (both timing
-runs of a pair share that cap). Budget-limited solvers are summarized separately from
-local convergence-based ones; see the Setup section.
+Applicable solvers are discovered from `SciMLBenchmarkTools.default_catalog()` via
+`discover_solvers(WARMUP_UNCONSTRAINED_PROBLEM; coverage = :recommended, include_derivative_free = true, include_global = true, include_stochastic = true, include_fixed_budget = true)`.
+Gradients (and Hessians for the Newton class) come from the NLPModels interface, so
+derivative-based methods use CUTEst's analytic derivatives rather than finite differences.
+Optimisers.jl rules (`first-order (fixed budget)`) need an `fg` closure, which
+`build_problem` supplies from `NLPModels.objgrad!`. `Ipopt` and `MadNLP` are configured
+with limited-memory Hessians (`hessian_approximation = "limited-memory"` and
+`MadNLP.CompactLBFGS`). Global NLopt methods requiring finite bounds are
+excluded by `solver_category_skip_reason`. Budget-limited solvers are summarized
+separately from local convergence-based ones.
+
+```julia
+unconstrained_solvers = discover_solvers(
+    WARMUP_UNCONSTRAINED_PROBLEM;
+    coverage = :recommended,
+    include_derivative_free = true,
+    include_global = true,
+    include_stochastic = true,
+    include_fixed_budget = true,
+)
+```
 
 ## Run
 
-Each (problem, solver) pair is solved twice by `run_single_solve` after a per-solver
-warm-up: the first run measures wall-clock time including any remaining compilation
-(`first_solve_secs`, `compile_secs`), and the second run on a fresh
-`OptimizationProblem` is the primary `secs` metric. If the first run already hits
-`MaxTime` (or otherwise exceeds the page `maxtime`), the second run is skipped so a
-timed-out pair costs one cap, not two. A row also records `solver_class`, the return
-code as reported by Optimization.jl, and a `status` of `OK` when `solve` returned,
-`FAILED` when it threw, or `LOAD_FAILED` when the CUTEst problem could not be
-constructed. `solver_reported_secs` is `sol.stats.time` when the backend provides it.
-`run_benchmarks` errors if a category is degenerate (too few completed rows or a solver
-with zero completions), so a broken environment fails the build instead of producing an
-empty page.
+Each (problem, solver) pair is solved twice by `run_single_solve` inside a guarded
+`Distributed` worker process after a per-solver warm-up: the first run measures
+wall-clock time including any remaining compilation (`first_solve_secs`, `compile_secs`),
+and the second run on a fresh `OptimizationProblem` is the primary `secs` metric. If the
+first run already hits `MaxTime` (or otherwise exceeds the page `maxtime`), the second run
+is skipped so a timed-out pair costs one cap, not two. A row also records `solver_class`,
+the return code as reported by Optimization.jl, `status`, `solver_reported_secs`, and
+solution-quality measurements (`objective`, `grad_norm`, `cons_viol`). `run_benchmarks`
+errors if a category is degenerate (too few completed rows or a solver with zero
+completions).
 
 ```julia
-# Worst case: 50 problems x 11 solvers x 30 s = 16,500 s, below the 22,500 s bound the
-# previous 5-solver / 90 s configuration had.
-unconstrained_timeout_seconds = 30.0
+# Worst case: 30 problems x 21 solvers x 20 s = 12,600 s.
+unconstrained_timeout_seconds = 20.0
 
 unc_results = run_benchmarks(
     "unconstrained",
     unconstrained_problems,
-    UNCONSTRAINED_SOLVERS;
+    unconstrained_solvers;
     maxtime = unconstrained_timeout_seconds,
 )
 
@@ -141,16 +142,17 @@ display(unc_results)
 
 ## Summary
 
-`summarize_results` groups rows by solver class and solver. `completion_rate` is the
-share of runs with `status == "OK"`, i.e. the solver returned at all. `success_rate` is
-the share of runs whose return code is in `SUCCESS_RETCODES` (`Success`, `Terminated`,
-`FirstOrderOptimal`) and is reported only for local convergence-based solvers. Runs that
-stopped at `MaxIters` or `MaxTime` count as completed but not successful. `median_secs`
-is the median of the clean-run wall-clock time over all rows for that solver, including
-unsuccessful ones; `median_compile_secs` / `total_compile_secs` summarize the rows with a
-recorded first-solve compilation time, which excludes rows lost to a hard timeout or a
-worker failure. No solution-quality metric (objective value, gradient norm) is recorded
-yet; see #1857.
+`summarize_results` groups rows by category, solver class, and solver. `completion_rate`
+is the share of runs with `status == "OK"`, `success_rate` is the share of runs whose
+return code is in `SUCCESS_RETCODES` (`Success`, `Terminated`, `FirstOrderOptimal`), and
+`verified_success_rate` additionally verifies solution quality: constraint/bound violation
+at most `FEAS_TOL` (`1e-6`), and either projected gradient norm at most `OPT_TOL` (`1e-5`)
+or relative objective gap at most `GAP_TOL` (`1e-6`) from the best feasible objective found
+for that problem. Success rates are reported only for local convergence-based solvers.
+Runs that stopped at `MaxIters` or `MaxTime` count as completed but not successful.
+`median_secs` is the median attempted-run wall-clock time; `median_compile_secs` and
+`total_compile_secs` summarize rows with recorded first-solve compilation timings. The
+Dolan–Moré performance profile compares solve times among verified successes.
 
 ```julia
 unc_summary = summarize_results(unc_results)
