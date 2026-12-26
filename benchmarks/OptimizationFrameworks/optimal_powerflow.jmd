@@ -1490,13 +1490,15 @@ nlpmodels_test_res = test_nlpmodels_prob(dataset, test_u0)
 
 Implementation reference: https://julianonconvex.github.io/Nonconvex.jl/stable/problem/dict_model/
 
-Nonconvex.jl is incompatible with Symbolics v7, so the code below is disabled and Nonconvex.jl is not part of this benchmark.
-When it was last enabled, it did not converge due to an upstream issue with the AD backend Zygote: https://github.com/JuliaNonconvex/Nonconvex.jl/issues/130
+Instances with more than 400 variables are skipped in the full benchmark loop (matching the `Optim.jl` limit)
+because `DictModel` sparse Jacobian construction with the default `AutoZygote` backend differentiates each
+constraint closure separately over an `OrderedDict`, stalling on larger cases (e.g. `pglib_opf_case60_c.m` at
+518 variables and `pglib_opf_case73_ieee_rts.m` at 824 variables; `symbolic = true` and `AutoForwardDiff()`
+also timed out on `case73_ieee_rts`).
 
 ```julia
-#=
 import Nonconvex
-Nonconvex.@load Ipopt
+using NonconvexIpopt
 
 function build_opf_nonconvex_prob(dataset)
     (; data, ref) = dataset
@@ -1711,7 +1713,7 @@ function solve_opf_nonconvex(dataset)
     )
 
     cost = result.minimum
-    feasible = result.status == 0 # just guessing this is correct for Ipopt
+    feasible = result.status in ("Solve_Succeeded", "Solved_To_Acceptable_Level", "Feasible_Point_Found")
 
     model_variables = Nonconvex.NonconvexCore.getnvars(model)
     model_constraints = Nonconvex.NonconvexCore.getnconstraints(model)
@@ -1765,19 +1767,35 @@ function test_nonconvex_prob(dataset, test_u0)
     end
     u0 = OrderedDict(keys(model.init) .=> getindex.((point,), keys(model.init)))
     obj = model.objective(u0)
-    cons = vcat(model.eq_constraints(u0), model.ineq_constraints(u0))
+    eq_cons = model.eq_constraints(u0)
+    ineq_raw = model.ineq_constraints(u0)
+    # Nonconvex splits each two-sided angle-difference bound into two one-sided
+    # inequalities and shifts each inequality by its RHS. Reconstruct the
+    # unshifted values (one thermal limit per arc, one angle difference per
+    # branch) so they can be compared directly against `test_cons`.
+    ref = dataset.ref
+    ineq_cons = Float64[]
+    for (k, (l, i, j)) in enumerate(ref[:arcs_from])
+        offset = 4 * (k - 1)
+        branch = ref[:branch][l]
+        rate_a2 = branch["rate_a"]^2
+        vad_lb = ineq_raw[offset + 3]
+        vad_ub = ineq_raw[offset + 4]
+        @assert vad_lb + vad_ub ≈ branch["angmin"] - branch["angmax"]
+        push!(ineq_cons, ineq_raw[offset + 1] + rate_a2)
+        push!(ineq_cons, ineq_raw[offset + 2] + rate_a2)
+        push!(ineq_cons, vad_ub + branch["angmax"])
+    end
+    cons = vcat(eq_cons, ineq_cons)
     obj, cons
 end
-=#
 ```
 
 ```julia
-#= Nonconvex tests disabled - package incompatible with Symbolics v7
 nonconvex_test_res = test_nonconvex_prob(dataset, test_u0)
 @assert nonconvex_test_res[1] ≈ test_obj
 @assert sort(abs.(nonconvex_test_res[2])) ≈ sort(abs.(test_cons))
 println(sort(abs.(nonconvex_test_res[2])))
-=#
 ```
 
 ```julia
@@ -2370,9 +2388,8 @@ res
 ```
 
 ```julia
-# Nonconvex disabled - incompatible with Symbolics v7
-# model, res = solve_opf_nonconvex(dataset);
-# res
+model, res = solve_opf_nonconvex(dataset);
+res
 ```
 
 ```julia
@@ -2401,9 +2418,8 @@ res
 ```
 
 ```julia
-# Nonconvex disabled - incompatible with Symbolics v7
-# model, res = solve_opf_nonconvex(dataset);
-# res
+model, res = solve_opf_nonconvex(dataset);
+res
 ```
 
 ```julia
@@ -2423,24 +2439,28 @@ function multidata_multisolver_benchmark(dataset_files; sizelimit = SIZE_LIMIT)
     mtk_time = Float64[]
     jump_time = Float64[]
     nlpmodels_time = Float64[]
+    nonconvex_time = Float64[]
     optim_time = Float64[]
 
     optimization_time_modelbuild = Float64[]
     mtk_time_modelbuild = Float64[]
     jump_time_modelbuild = Float64[]
     nlpmodels_time_modelbuild = Float64[]
+    nonconvex_time_modelbuild = Float64[]
     optim_time_modelbuild = Float64[]
 
     optimization_time_compilation = Float64[]
     mtk_time_compilation = Float64[]
     jump_time_compilation = Float64[]
     nlpmodels_time_compilation = Float64[]
+    nonconvex_time_compilation = Float64[]
     optim_time_compilation = Float64[]
 
     optimization_cost = Float64[]
     mtk_cost = Float64[]
     jump_cost = Float64[]
     nlpmodels_cost = Float64[]
+    nonconvex_cost = Float64[]
     optim_cost = Float64[]
 
     for file in dataset_files
@@ -2487,14 +2507,25 @@ function multidata_multisolver_benchmark(dataset_files; sizelimit = SIZE_LIMIT)
         push!(nlpmodels_time_compilation, res["time_solve_compilation"])
         push!(nlpmodels_cost, res["cost"])
 
-        #=
-        @info "Running Nonconvex.jl"
-        model, res = solve_opf_nonconvex(dataset)
-        push!(nonconvex_time, res["time_solve"])
-        push!(nonconvex_time_modelbuild, res["time_build"])
-        push!(nonconvex_time_compilation, res["time_solve_compilation"])
-        push!(nonconvex_cost, res["cost"])
-        =#
+        if model_variables > 400
+            # Match Optim.jl's 400-variable limit: on larger DictModel instances
+            # (e.g. case60_c at 518 vars, case73_ieee_rts at 824 vars / 1107
+            # constraints), NonconvexCore's default AutoZygote sparse Jacobian
+            # differentiates each constraint closure separately over an OrderedDict,
+            # and both symbolic = true and AutoForwardDiff() also timed out (>300s).
+            @info "Variable size over Nonconvex.jl limit. Skipping for now"
+            push!(nonconvex_time, NaN)
+            push!(nonconvex_time_modelbuild, NaN)
+            push!(nonconvex_time_compilation, NaN)
+            push!(nonconvex_cost, NaN)
+        else
+            @info "Running Nonconvex.jl"
+            model, res = solve_opf_nonconvex(dataset)
+            push!(nonconvex_time, res["time_solve"])
+            push!(nonconvex_time_modelbuild, res["time_build"])
+            push!(nonconvex_time_compilation, res["time_solve_compilation"])
+            push!(nonconvex_cost, res["cost"])
+        end
 
         if model_variables > 400
             @info "Variable size over Optim.jl limit. Skipping for now"
@@ -2522,7 +2553,9 @@ function multidata_multisolver_benchmark(dataset_files; sizelimit = SIZE_LIMIT)
         :nlpmodels => nlpmodels_time, :nlpmodels_modelbuild => nlpmodels_time_modelbuild,
         :nlpmodels_wcompilation => nlpmodels_time_compilation,
         :nlpmodels_cost => nlpmodels_cost,
-        #:nonconvex => nonconvex_time, :nonconvex_modelbuild => nonconvex_time_modelbuild, :nonconvex_wcompilation => nonconvex_time_compilation,  :nonconvex_cost => nonconvex_cost,
+        :nonconvex => nonconvex_time, :nonconvex_modelbuild => nonconvex_time_modelbuild,
+        :nonconvex_wcompilation => nonconvex_time_compilation,
+        :nonconvex_cost => nonconvex_cost,
         :optim => optim_time, :optim_modelbuild => optim_time_modelbuild,
         :optim_wcompilation => optim_time_compilation, :optim_cost => optim_cost)
 end
