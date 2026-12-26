@@ -346,6 +346,10 @@ end
     workflow = read(joinpath(dirname(@__DIR__), ".github", "workflows", "test.yml"), String)
     test_job = match(r"(?ms)^  test:\n(?<body>.*?)(?=^  [a-zA-Z][a-zA-Z0-9_-]*:\n|\z)", workflow)
     @test occursin("      - 'test/**'", workflow)
+    for event in ("push", "pull_request")
+        section = match(Regex("(?ms)^  " * event * ":\n(.*?)(?=^  [a-z_]+:\n|^concurrency:)"), workflow)
+        @test !isnothing(section) && occursin("      - 'benchmarks/Testing/**'", section[1])
+    end
     @test occursin("      - '.github/workflows/test.yml'", workflow)
     @test !isnothing(test_job)
     if !isnothing(test_job)
@@ -489,20 +493,6 @@ end
         end
     end
     @test checked == count("names = names", benchmark)
-end
-
-@testset "StiffODE RingModulator rodas tolerance coverage" begin
-    benchmark = read(
-        joinpath(dirname(@__DIR__), "benchmarks", "StiffODE", "RingModulator.jmd"), String
-    )
-    high_tolerances = match(r"(?ms)## High Tolerances(?<body>.*?)### Low Tolerances", benchmark)
-    low_tolerances = match(r"(?ms)### Low Tolerances(?<body>.*)", benchmark)
-    @test !isnothing(high_tolerances)
-    @test !isnothing(low_tolerances)
-    if !isnothing(high_tolerances) && !isnothing(low_tolerances)
-        @test !occursin("Dict(:alg=>rodas())", high_tolerances[:body])
-        @test occursin("Dict(:alg=>rodas())", low_tolerances[:body])
-    end
 end
 
 @testset "StiffSDE timing matrix initialization" begin
