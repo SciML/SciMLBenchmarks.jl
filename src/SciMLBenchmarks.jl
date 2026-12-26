@@ -80,17 +80,7 @@ function weave_folder(folder, build_list = (:script, :github))
 end
 
 function _package_status(mode = Pkg.PKGMODE_PROJECT)
-    @static if VERSION >= v"1.4"
-        return sprint(io -> Pkg.status(; io = io, mode = mode))
-    else
-        project = Base.active_project()
-        project === nothing && return Pkg.status(; mode = mode)
-        mode_name = mode == Pkg.PKGMODE_MANIFEST ? "PKGMODE_MANIFEST" : "PKGMODE_PROJECT"
-        code = "empty!(LOAD_PATH); push!(LOAD_PATH, \"@stdlib\"); using Pkg; Pkg.status(mode=Pkg.$mode_name)"
-        julia = joinpath(Sys.BINDIR, Sys.iswindows() ? "julia.exe" : "julia")
-        cmd = `$julia --startup-file=no --project=$project -e $code`
-        return read(cmd, String)
-    end
+    return sprint(io -> Pkg.status(; io = io, mode = mode))
 end
 
 function bench_footer(folder = nothing, file = nothing)
@@ -183,12 +173,10 @@ end
         vinfo = sprint(InteractiveUtils.versioninfo)
 
         # Precompile Pkg.status operations (used in bench_footer)
-        @static if VERSION >= v"1.4"
-            proj_status = _package_status()
-            manifest_status = _package_status(Pkg.PKGMODE_MANIFEST)
-            chomp(proj_status)
-            chomp(manifest_status)
-        end
+        proj_status = _package_status()
+        manifest_status = _package_status(Pkg.PKGMODE_MANIFEST)
+        chomp(proj_status)
+        chomp(manifest_status)
     end
 end
 
