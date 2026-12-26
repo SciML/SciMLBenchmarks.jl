@@ -68,6 +68,7 @@ profile = DAE(
     coverage = :comprehensive,
     outputs = (:endpoint, :dense),
     external = :available,
+    reference_ids = (:rodas5p, :fbdf, :nordsieckbdf, :dfbdf, :dnordsieckbdf, :ida),
     abstols = abstols,
     reltols = reltols,
     numruns = 10,
@@ -126,9 +127,11 @@ petsc_abstols = 1.0 ./ 10.0 .^ (6:8)
 petsc_reltols = 1.0 ./ 10.0 .^ (2:4)
 petsc_setups = [Dict(:prob_choice => 1, :alg=>TSDAE("bdf"; order = 5)),
     Dict(:prob_choice => 1, :alg=>DFBDF()),
+    Dict(:prob_choice => 1, :alg=>DNordsieckBDF()),
     Dict(:prob_choice => 1, :alg=>IDA()),
     Dict(:prob_choice => 2, :alg=>TSImplicit("bdf"; order = 5)),
     Dict(:prob_choice => 2, :alg=>FBDF()),
+    Dict(:prob_choice => 2, :alg=>NordsieckBDF()),
     Dict(:prob_choice => 2, :alg=>TSRosW("ra34pw2")),
     Dict(:prob_choice => 2, :alg=>ROS34PW2()),
     Dict(:prob_choice => 2, :alg=>Rodas5P())
@@ -144,6 +147,7 @@ the time:
 
 ```julia
 for (name, alg, prob) in [("TSDAE", TSDAE("bdf"; order = 5), daeprob), ("DFBDF", DFBDF(), daeprob),
+        ("DNordsieckBDF", DNordsieckBDF(), daeprob),
         ("TSRosW", TSRosW("ra34pw2"), mmprob), ("ROS34PW2", ROS34PW2(), mmprob)]
     short = remake(prob, tspan = (0.0, 1e-6))
     local sol = solve(short, alg, save_everystep = false)
