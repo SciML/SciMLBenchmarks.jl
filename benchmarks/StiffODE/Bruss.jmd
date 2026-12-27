@@ -9,7 +9,7 @@ using OrdinaryDiffEq, DiffEqDevTools, Sundials, ParameterizedFunctions, Plots,
       LinearAlgebra, IncompleteLU, AlgebraicMultigrid, Symbolics, ModelingToolkit,
       RecursiveFactorization
 using OrdinaryDiffEqBDF, OrdinaryDiffEqSDIRK, OrdinaryDiffEqStabilizedRK
-using OrdinaryDiffEqExponentialRK, ExponentialUtilities, SciMLOperators, FFTW, Printf
+using OrdinaryDiffEqExponentialRK, ExponentialUtilities, SciMLOperators, FFTL, Printf
 gr()
 
 const N = 8
@@ -273,7 +273,7 @@ du/dt = L*u + g(u,t)
 
 `L` is the block-diagonal periodic Laplacian, one block per species; `g` is the reaction
 plus forcing remainder. Same PDE, same spatial discretization, same parameters — only the
-declaration differs. This decalaration is what Exponential Integrators needs.
+declaration differs. This split exposes the linear operator to exponential integrators.
 
 
 ```julia
@@ -762,6 +762,14 @@ let v = randn(2*N_LARGE^2), pn = bruss_params(N_LARGE)[2]
     rel  = norm(Lfft*v - Lsp*v)/norm(Lsp*v)
     @assert rel < 1e-12 "FFT symbol disagrees with the sparse Laplacian: $rel"
     @printf("FFT operator check: relative difference %.3e\n", rel)
+    @assert parentmodule(typeof(Lfft.plan)) === FFTL "default FFT backend is not FFTL"
+    phis_fft = ExponentialUtilities.phi(0.01 * Lfft, 2)
+    phis_dense = ExponentialUtilities.phi(0.01 * Matrix(Lsp), 2)
+    phi_rel = maximum(
+        norm(phis_fft[k + 1] * v - phis_dense[k + 1] * v) /
+        max(norm(phis_dense[k + 1] * v), eps()) for k in 0:2)
+    @assert phi_rel < 1e-10 "FFT phi disagrees with dense reference: $phi_rel"
+    @printf("FFT phi check: relative difference %.3e\n", phi_rel)
 end
 
 # FBDF rather than CVODE here. :KLU needs an analytic sparse Jacobian this problem does not
@@ -770,10 +778,33 @@ end
 # the whole point of declaring it. Three decades tighter than the tightest benchmarked
 # tolerance below.
 sol_L = solve(prob_L_full, FBDF(), abstol = 1/10^13, reltol = 1/10^13,
-    maxiters = Int(5e6), save_everystep = false)
+    maxiters = Int(5e6))
 @assert SciMLBase.successful_retcode(sol_L) "N=$N_LARGE reference failed: $(sol_L.retcode)"
 test_sol_L = TestSolution(sol_L)
+saveat_L = collect(range(TSPAN_LARGE...; length = 21))
 println("N=$N_LARGE, $(2*N_LARGE^2) ODEs, tspan $TSPAN_LARGE")
+
+let
+    sols = (
+        solve(prob_L_full, FBDF(); abstol = 1e-4, reltol = 1e-4,
+              saveat = saveat_L, save_everystep = false, maxiters = Int(1e6)),
+        solve(prob_L_nosp, FBDF(); abstol = 1e-4, reltol = 1e-4,
+              saveat = saveat_L, save_everystep = false, maxiters = Int(1e6)),
+        solve(prob_L_split, ETDRK4(krylov = true, m = 15); dt = 0.005, adaptive = false,
+              saveat = saveat_L, save_everystep = false),
+        solve(prob_L_fft, ETDRK4(krylov = false); dt = 0.005, adaptive = false,
+              saveat = saveat_L, save_everystep = false),
+    )
+    @assert all(sol.t == sols[1].t for sol in sols) "N=32 comparison paths saved different timestamps"
+    @assert sols[1].t == saveat_L "N=32 comparison timestamps do not match saveat_L"
+    cand = sols[3]
+    l2_clean = appxtrue(cand, test_sol_L).errors[:l2]
+    cand_pert = deepcopy(cand)
+    mid_idx = findfirst(t -> t ≈ 0.5, cand.t)
+    cand_pert.u[mid_idx] .= cand_pert.u[mid_idx] .+ 0.1
+    l2_pert = appxtrue(cand_pert, test_sol_L).errors[:l2]
+    @assert l2_pert > l2_clean "interior-only perturbation did not change :l2"
+end
 ```
 
 ### Work-precision at N = 32
@@ -791,26 +822,26 @@ newton_L = [Dict(:alg => FBDF()), Dict(:alg => QNDF())]
 names_L  = ["FBDF (Newton) - sparsity specified", "QNDF (Newton) - sparsity specified"]
 wp_L_newton = WorkPrecisionSet(prob_L_full, abstols_L, reltols_L, newton_L;
     names = names_L, numruns = NUMRUNS_LARGE, error_estimate = :l2,
-    save_everystep = false, appxsol = test_sol_L, maxiters = Int(1e6))
+    save_everystep = false, saveat = saveat_L, appxsol = test_sol_L, maxiters = Int(1e6))
 
 names_L_nosp = ["FBDF (Newton) - no sparsity", "QNDF (Newton) - no sparsity"]
 wp_L_nosp = WorkPrecisionSet(prob_L_nosp, abstols_L, reltols_L, newton_L;
     names = names_L_nosp, numruns = NUMRUNS_LARGE, error_estimate = :l2,
-    save_everystep = false, appxsol = test_sol_L, maxiters = Int(1e6))
+    save_everystep = false, saveat = saveat_L, appxsol = test_sol_L, maxiters = Int(1e6))
 
 krylov_L = [Dict(:alg => ETDRK3(krylov = true, m = 15), :dts => dts_L),
             Dict(:alg => ETDRK4(krylov = true, m = 15), :dts => dts_L)]
 names_L_kry = ["ETDRK3 m=15 (fixed dt, Krylov)", "ETDRK4 m=15 (fixed dt, Krylov)"]
 wp_L_kry = WorkPrecisionSet(prob_L_split, abstols_Ldt, reltols_Ldt, krylov_L;
     names = names_L_kry, numruns = NUMRUNS_LARGE, error_estimate = :l2,
-    save_everystep = false, appxsol = test_sol_L, maxiters = Int(1e6))
+    save_everystep = false, saveat = saveat_L, appxsol = test_sol_L, maxiters = Int(1e6))
 
 fft_L = [Dict(:alg => ETDRK3(krylov = false), :dts => dts_L),
          Dict(:alg => ETDRK4(krylov = false), :dts => dts_L)]
 names_L_fft = ["ETDRK3 (fixed dt, FFT)", "ETDRK4 (fixed dt, FFT)"]
 wp_L_fft = WorkPrecisionSet(prob_L_fft, abstols_Ldt, reltols_Ldt, fft_L;
     names = names_L_fft, numruns = NUMRUNS_LARGE, error_estimate = :l2,
-    save_everystep = false, appxsol = test_sol_L, maxiters = Int(1e6))
+    save_everystep = false, saveat = saveat_L, appxsol = test_sol_L, maxiters = Int(1e6))
 
 p_L = plot(wp_L_newton, label = reshape(names_L, 1, :), markershape = :auto,
     title = "Brusselator 2D N=$N_LARGE ($(2*N_LARGE^2) ODEs)")
@@ -828,7 +859,7 @@ needs to reach the same accuracy, so the question is not which curve is lowest a
 size but whether the curves **cross** as the grid grows.
 
 ```julia
-l2err(u, uref) = sqrt(sum(abs2, u .- uref)/length(uref))
+final_rms(u, uref) = sqrt(sum(abs2, u .- uref)/length(uref))
 
 # Wall time to reach `target`, log-log interpolated through a short sweep. Returns NaN when
 # the sweep never brackets the target, so a method that cannot reach it is absent from the
@@ -846,7 +877,7 @@ function time_at_accuracy(prob, alg, uref, settings;
             best = min(best, el)
         end
         (sol === nothing || !SciMLBase.successful_retcode(sol)) && continue
-        e = l2err(vec(sol.u[end]), uref)
+        e = final_rms(vec(sol.u[end]), uref)
         (isfinite(e) && e > 0) || continue
         push!(es, e); push!(ts, best)
     end
@@ -906,7 +937,7 @@ end
 
 odes = 2 .* scaling_Ns .^ 2
 p_scale = plot(xscale = :log10, yscale = :log10, xlabel = "ODEs (2N^2)",
-    ylabel = "time to reach l2 = $scaling_target (s)",
+    ylabel = "time to reach final-state RMS = $scaling_target (s)",
     title = "Cost at matched accuracy against problem size", legend = :topleft)
 for k in ("FBDF", "QNDF", "ETDRK3 Krylov m=15", "ETDRK3 FFT")
     plot!(p_scale, odes, scaling[k], label = k, markershape = :auto)

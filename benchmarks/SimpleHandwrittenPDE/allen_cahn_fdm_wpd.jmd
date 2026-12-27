@@ -90,13 +90,29 @@ function full_branched_f!(du,u,p,t)
     # up as a dt-independent l2 error of 3.36e-3 on every curve in the file.
 end
 prob_full = ODEProblem(full_branched_f!, prob.u0, prob.tspan, prob.p)
-@time sol = solve(prob_full, FBDF(autodiff=AutoFiniteDiff()), abstol=1e-12, reltol=1e-12, maxiters=Int(1e6), save_everystep=false)
+@time sol = solve(prob_full, FBDF(autodiff=AutoFiniteDiff()), abstol=1e-12, reltol=1e-12, maxiters=Int(1e6))
+@assert SciMLBase.successful_retcode(sol) "FBDF reference failed: $(sol.retcode)"
 
 test_sol = TestSolution(sol) # Reference solution for error estimation
+saveat_wp = collect(range(prob.tspan[1], prob.tspan[2]; length = 21))
 
 tslices = LinRange(prob.tspan..., 50)
 ys = mapreduce(sol, hcat, tslices)
 plt = heatmap(xs, tslices, ys', xlabel="x", ylabel="t")
+
+sol_tsit5 = solve(prob, Tsit5(); abstol = 1e-12, reltol = 1e-12)
+mid_err = maximum(abs, sol(0.5) .- sol_tsit5(0.5))
+@assert mid_err < 1e-8 "heatmap midpoint disagrees with independent Tsit5 by $mid_err"
+
+cand_wp = solve(prob, ETDRK4(); dt = 0.0025, adaptive = false,
+                saveat = saveat_wp, save_everystep = false)
+l2_clean = appxtrue(cand_wp, test_sol).errors[:l2]
+cand_pert = deepcopy(cand_wp)
+mid_idx = findfirst(t -> t ≈ 0.5, cand_wp.t)
+cand_pert.u[mid_idx] .= cand_pert.u[mid_idx] .+ 0.1
+l2_pert = appxtrue(cand_pert, test_sol).errors[:l2]
+@assert l2_pert > 0 "interior-only perturbation produced zero :l2"
+@assert l2_pert > l2_clean "interior-only perturbation did not change :l2"
 ```
 
 ## Work-Precision Diagrams
@@ -123,7 +139,7 @@ labels = hcat(
 )
 @time wp = WorkPrecisionSet(prob, abstols, reltols, setups;
     print_names=true, names=labels, numruns=5, error_estimate=:l2,
-    save_everystep=false, appxsol=test_sol, maxiters=Int(1e5));
+    save_everystep=false, saveat=saveat_wp, appxsol=test_sol, maxiters=Int(1e5));
 
 plot(wp, label=labels, markershape=:auto, title="Work-Precision Diagram, High Tolerance")
 ```
@@ -152,7 +168,7 @@ labels = hcat(
 )
 @time wp = WorkPrecisionSet(prob, abstols, reltols, setups;
     print_names=true, names=labels, numruns=5, error_estimate=:l2,
-    save_everystep=false, appxsol=test_sol, maxiters=Int(1e5));
+    save_everystep=false, saveat=saveat_wp, appxsol=test_sol, maxiters=Int(1e5));
 
 plot(wp, label=labels, markershape=:auto, title="ExpRK Methods, High Tolerance")
 ```
@@ -227,7 +243,7 @@ labels = hcat(
 )
 @time wp = WorkPrecisionSet([prob, prob_joined], abstols, reltols, setups;
     print_names=true, names=labels, numruns=5, error_estimate=:l2,
-    save_everystep=false, appxsol=[test_sol, test_sol], maxiters=Int(1e5));
+    save_everystep=false, saveat=saveat_wp, appxsol=[test_sol, test_sol], maxiters=Int(1e5));
 
 plot(wp, label=labels, markershape=:auto, title="Multirate Methods, High Tolerance")
 ```
@@ -273,13 +289,13 @@ labels = hcat(
 )
 @time wp = WorkPrecisionSet(prob, abstols, reltols, setups;
     print_names=true, names=labels, numruns=5, error_estimate=:l2,
-    save_everystep=false, appxsol=test_sol, maxiters=Int(1e5));
+    save_everystep=false, saveat=saveat_wp, appxsol=test_sol, maxiters=Int(1e5));
 
 abstols_newton = 0.1 .^ (2:6); reltols_newton = abstols_newton
 @time wp_newton = WorkPrecisionSet(prob_full, abstols_newton, reltols_newton,
     [Dict(:alg => FBDF())];
     print_names=true, names=hcat("FBDF (Newton)"), numruns=5, error_estimate=:l2,
-    save_everystep=false, appxsol=test_sol, maxiters=Int(1e6));
+    save_everystep=false, saveat=saveat_wp, appxsol=test_sol, maxiters=Int(1e6));
 
 p_high = plot(wp, label=labels, markershape=:auto, title="Between Families, High Tolerances")
 plot!(p_high, wp_newton, label=hcat("FBDF (Newton)"), markershape=:auto)
@@ -313,7 +329,7 @@ labels = hcat(
 )
 @time wp = WorkPrecisionSet(prob, abstols, reltols, setups;
     print_names=true, names=labels, numruns=5, error_estimate=:l2,
-    save_everystep=false, appxsol=test_sol, maxiters=Int(1e5));
+    save_everystep=false, saveat=saveat_wp, appxsol=test_sol, maxiters=Int(1e5));
 
 plot(wp, label=labels, markershape=:auto, title="IMEX Methods, Band Linsolve, Low Tolerances")
 ```
@@ -340,7 +356,7 @@ labels = hcat(
 )
 @time wp = WorkPrecisionSet(prob, abstols, reltols, setups;
     print_names=true, names=labels, numruns=5, error_estimate=:l2,
-    save_everystep=false, appxsol=test_sol, maxiters=Int(1e5));
+    save_everystep=false, saveat=saveat_wp, appxsol=test_sol, maxiters=Int(1e5));
 
 plot(wp, label=labels, markershape=:auto, title="IMEX Methods, Krylov Linsolve, Low Tolerances")
 ```
@@ -427,7 +443,7 @@ labels = hcat(
 )
 @time wp = WorkPrecisionSet(prob, abstols, reltols, setups;
     print_names=true, names=labels, numruns=5, error_estimate=:l2,
-    save_everystep=false, appxsol=test_sol, maxiters=Int(1e5));
+    save_everystep=false, saveat=saveat_wp, appxsol=test_sol, maxiters=Int(1e5));
 
 plot(wp, label=labels, markershape=:auto, title="IMEX Methods, Krylov Linsolve, Low Tolerances")
 ```
@@ -461,7 +477,7 @@ labels = hcat(
 )
 @time wp = WorkPrecisionSet(prob, abstols, reltols, setups;
     print_names=true, names=labels, numruns=5, error_estimate=:l2,
-    save_everystep=false, appxsol=test_sol, maxiters=Int(1e5));
+    save_everystep=false, saveat=saveat_wp, appxsol=test_sol, maxiters=Int(1e5));
 
 plot(wp, label=labels, markershape=:auto, title="ExpRK Methods, Low Tolerances")
 ```
@@ -480,7 +496,7 @@ setups = [
 labels = hcat("ARKODE (nondiagonal linsolve)", "ETDRK3", "ETDRK4")
 @time wp = WorkPrecisionSet(prob, abstols, reltols, setups;
     print_names=true, names=labels, numruns=5, error_estimate=:l2,
-    save_everystep=false, appxsol=test_sol, maxiters=Int(1e5));
+    save_everystep=false, saveat=saveat_wp, appxsol=test_sol, maxiters=Int(1e5));
 
 # Newton baseline, separate call on the combined problem for the reason given in the
 # high-tolerance section above.
@@ -488,7 +504,7 @@ abstols_newton = 0.1 .^ (6:12); reltols_newton = abstols_newton
 @time wp_newton = WorkPrecisionSet(prob_full, abstols_newton, reltols_newton,
     [Dict(:alg => FBDF())];
     print_names=true, names=hcat("FBDF (Newton)"), numruns=5, error_estimate=:l2,
-    save_everystep=false, appxsol=test_sol, maxiters=Int(1e6));
+    save_everystep=false, saveat=saveat_wp, appxsol=test_sol, maxiters=Int(1e6));
 
 p_low = plot(wp, label=labels, markershape=:auto, title="Between Families, Low Tolerances")
 plot!(p_low, wp_newton, label=hcat("FBDF (Newton)"), markershape=:auto)
