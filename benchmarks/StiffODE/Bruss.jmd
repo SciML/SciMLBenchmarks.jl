@@ -548,7 +548,8 @@ setups = [
     Dict(:alg=>KenCarp4()),
     Dict(:alg=>KenCarp47()),
     # Dict(:alg=>QNDF()), # bad
-    Dict(:alg=>FBDF())
+    Dict(:alg=>FBDF()),
+    Dict(:alg=>NordsieckBDF())
 ]
 wp = WorkPrecisionSet(probs, abstols, reltols, setups;
     save_everystep = false, appxsol = test_sol, maxiters = Int(1e5), numruns = 10)
@@ -560,7 +561,9 @@ setups = [
     Dict(:alg=>KenCarp47(linsolve = KLUFactorization()), :prob_choice => 2),
     Dict(:alg=>KenCarp47(linsolve = KrylovJL_GMRES()), :prob_choice => 2),
     Dict(:alg=>FBDF(linsolve = KLUFactorization()), :prob_choice => 2),
+    Dict(:alg=>NordsieckBDF(linsolve = KLUFactorization()), :prob_choice => 2),
     Dict(:alg=>FBDF(linsolve = KrylovJL_GMRES()), :prob_choice => 2),
+    Dict(:alg=>NordsieckBDF(linsolve = KrylovJL_GMRES()), :prob_choice => 2),
     Dict(:alg=>CVODE_BDF(linear_solver = :KLU), :prob_choice => 2),
     Dict(
         :alg=>CVODE_BDF(linear_solver = :GMRES, prec = precilu, psetup = psetupilu, prec_side = 1),
@@ -569,7 +572,8 @@ setups = [
     Dict(:alg=>TSRKC3(), :prob_choice => 2),
 ]
 names = ["KenCarp47 KLU MTK", "KenCarp47 GMRES MTK",
-    "FBDF KLU MTK", "FBDF GMRES MTK",
+    "FBDF KLU MTK", "NordsieckBDF KLU MTK",
+    "FBDF GMRES MTK", "NordsieckBDF GMRES MTK",
     "CVODE MTK KLU", "CVODE iLU MTK GMRES",
     "ROCK4 MTK", "TSRKC3 MTK"
 ];
@@ -579,7 +583,7 @@ plot(wp)
 ```
 
 Although the stabilized methods do not use the Jacobian,
-they are substantially faster than the implicit methods on this test.
+they are competitive with the implicit methods on this test; in the latest run `NordsieckBDF` with KLU is generally the fastest.
 
 ### Low Tolerances
 
@@ -614,7 +618,9 @@ setups = [
     Dict(:alg=>KenCarp47(linsolve = KLUFactorization()), :prob_choice => 2),
     Dict(:alg=>KenCarp47(linsolve = KrylovJL_GMRES()), :prob_choice => 2),
     Dict(:alg=>FBDF(linsolve = KLUFactorization()), :prob_choice => 2),
+    Dict(:alg=>NordsieckBDF(linsolve = KLUFactorization()), :prob_choice => 2),
     Dict(:alg=>FBDF(linsolve = KrylovJL_GMRES()), :prob_choice => 2),
+    Dict(:alg=>NordsieckBDF(linsolve = KrylovJL_GMRES()), :prob_choice => 2),
     Dict(:alg=>Rodas5P(linsolve = KrylovJL_GMRES()), :prob_choice => 2),
     Dict(:alg=>CVODE_BDF(linear_solver = :KLU), :prob_choice => 2),
     Dict(
@@ -624,7 +630,8 @@ setups = [
     Dict(:alg=>TSRKC3(), :prob_choice => 2),
 ]
 names = ["KenCarp47 KLU MTK", "KenCarp47 GMRES MTK",
-    "FBDF KLU MTK", "FBDF GMRES MTK",
+    "FBDF KLU MTK", "NordsieckBDF KLU MTK",
+    "FBDF GMRES MTK", "NordsieckBDF GMRES MTK",
     "Rodas5P GMRES MTK",
     "CVODE MTK KLU", "CVODE iLU MTK GMRES",
     "ROCK4 MTK", "TSRKC3 MTK"
@@ -634,9 +641,8 @@ wp = WorkPrecisionSet(probs, abstols, reltols, setups; names = names,
 plot(wp)
 ```
 
-The stabilized methods outperformed the implicit methods again.
-Although ROCK4 is marginally faster at moderate tolerances,
-TSRKC3 is more robust and more reliably meets the prescribed tolerances, making it the better choice.
+In the latest run, `ROCK4` and `NordsieckBDF` with KLU are the fastest methods at moderate tolerances,
+while `TSRKC3` reaches the smallest errors of all the methods in this comparison.
 
 ## Problem size dependence
 

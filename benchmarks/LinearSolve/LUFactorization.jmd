@@ -6,6 +6,11 @@ author: Chris Rackauckas
 ```julia
 using BenchmarkTools, Random, VectorizationBase
 using LinearAlgebra, LinearSolve, RecursiveFactorization, MKL_jll
+# FastLapackInterface backs FastLUFactorization: its `init_cacheval`/`solve!` live in
+# LinearSolveFastLapackInterfaceExt, so the algorithm silently has no method unless the
+# package is loaded here. Same reason RecursiveFactorization is loaded above (it backs
+# both RFLUFactorization and ButterflyFactorization).
+using FastLapackInterface
 nc = min(Int(VectorizationBase.num_cores()), Threads.nthreads())
 BLAS.set_num_threads(nc)
 BenchmarkTools.DEFAULT_PARAMETERS.seconds = 0.5
@@ -19,8 +24,26 @@ function luflop(m, n = m; innerflop = 2)
     end
 end
 
+# LinearSolve's LoadMKL_JLL preference defaults to false on AMD EPYC (this
+# runner's CPU; SciML/LinearSolve.jl#518), and when it is false MKL_jll is not loaded
+# at all, so MKLLUFactorization throws instead of running. This folder's
+# Project.toml sets the preference to true precisely so MKL IS measured here:
+# whether MKL still loses to OpenBLAS and RF on EPYC is a question this
+# benchmark should answer, not assume. The probe is a safety net: if MKL
+# still cannot load, say so on the page rather than erroring the sweep.
+mkl_works = try
+    solve(LinearProblem(Matrix(8.0I, 8, 8), ones(8)), MKLLUFactorization())
+    true
+catch
+    false
+end
+mkl_works || println("MKLLUFactorization excluded: MKL failed to load in this ",
+    "environment even with LoadMKL_JLL = true (see SciML/LinearSolve.jl#518).")
+
 algs = [LUFactorization(), GenericLUFactorization(), RFLUFactorization(),
-    MKLLUFactorization(), FastLUFactorization(), SimpleLUFactorization()]
+    (mkl_works ? [MKLLUFactorization()] : [])...,
+    FastLUFactorization(), SimpleLUFactorization(),
+    ButterflyFactorization(Val(true))]
 res = [Float64[] for i in 1:length(algs)]
 
 ns = 4:8:500
@@ -34,7 +57,8 @@ for i in 1:length(ns)
 
     for j in 1:length(algs)
         bt = @belapsed solve(prob, $(algs[j])).u setup=(prob = LinearProblem(
-            copy(A), copy(b); u0 = copy(u0), alias_A = true, alias_b = true))
+            copy(A), copy(b); u0 = copy(u0),
+            alias = LinearAliasSpecifier(alias_A = true, alias_b = true)))
         push!(res[j], luflop(n) / bt / 1e9)
     end
 end
@@ -51,6 +75,44 @@ for i in 2:length(res)
     plot!(p, ns, res[i]; label = string(Symbol(parameterless_type(algs[i]))))
 end
 p
+```
+
+## Declarative Work-Precision & Cache Reuse
+
+The section below uses `SciMLBenchmarkTools.autobenchmark` with `DenseLinearSolve`
+to discover loaded dense direct solvers via `SciMLBase.alg_spec`, report both
+fresh-factorization (`:factorize`) and cached re-solve (`:resolve`) performance
+at `N = 500`, and rank methods by Pareto frontier.
+
+```julia
+using SciMLBenchmarkTools
+
+rng_wp = MersenneTwister(123)
+A_dense = rand(rng_wp, 500, 500)
+b_dense = rand(rng_wp, 500)
+prob_dense = LinearProblem(A_dense, b_dense)
+
+dense_profile = DenseLinearSolve(
+    coverage = :comprehensive,
+    outputs = (:factorize, :resolve),
+    include_cache_reuse = true,
+    exclude = mkl_works ? Symbol[] : [:mkl_lu],
+    numruns = 20,
+    timeout = 30.0,
+)
+dense_report = autobenchmark(
+    prob_dense, dense_profile;
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "DenseLU500",
+)
+for view in plot_views(dense_report; lanes = (:factorize, :resolve))
+    display(plot(view))
+end
+```
+
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(dense_report))
 ```
 
 ## Appendix

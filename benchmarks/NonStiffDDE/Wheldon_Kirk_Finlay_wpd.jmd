@@ -15,165 +15,75 @@ y_2'(t) &= \frac{100y_1(t)}{1 + 40y_2(t)} - 2.43y_2(t)
 ```
 
 ```julia
-using DelayDiffEq, DiffEqDevTools, Plots
+using DelayDiffEq, DiffEqDevTools, Plots, SciMLLogging
 using OrdinaryDiffEqLowOrderRK, OrdinaryDiffEqTsit5, OrdinaryDiffEqVerner
 using OrdinaryDiffEqNonlinearSolve: NLFunctional
-using DDEProblemLibrary: prob_dde_DDETST_A2 as prob
+using DDEProblemLibrary: prob_dde_DDETST_A2
 gr()
+
+prob = remake(prob_dde_DDETST_A2; calck = true)
 
 sol = solve(prob, MethodOfSteps(Vern9(); fpsolve = NLFunctional(; max_iter = 1000));
     reltol = 1e-14, abstol = 1e-14)
-test_sol = TestSolution(sol)
 plot(sol)
 ```
 
-## Low order RK methods
-
-### High tolerances
-
-First we compare final errors of solutions with low order RK methods at high tolerances.
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
-
-setups = [Dict(:alg=>MethodOfSteps(BS3())),
-    Dict(:alg=>MethodOfSteps(Tsit5())),
-    Dict(:alg=>MethodOfSteps(RK4())),
-    Dict(:alg=>MethodOfSteps(DP5())),
-    Dict(:alg=>MethodOfSteps(OwrenZen3())),
-    Dict(:alg=>MethodOfSteps(OwrenZen4())),
-    Dict(:alg=>MethodOfSteps(OwrenZen5()))]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final)
-plot(wp)
-```
-
-Next we test interpolation errors:
+The benchmark suite is generated automatically via `DiffEqDevTools.autobenchmark`
+with `NonstiffDDE`, wrapping loaded `OrdinaryDiffEq` explicit Runge-Kutta solvers
+with `MethodOfSteps(; fpsolve = NLFunctional(; max_iter = 1000))`. `calck = true`
+is forwarded on `prob` because the `:endpoint` lane sets `save_everystep = false`,
+which otherwise leaves `DelayDiffEq`'s history ODE cache with `calck = false` and
+corrupts `DP5`'s dense history interpolation. `BS5` is excluded because it overshoots into `y₁(t - 20) < 0` at loose tolerance, triggering a `DomainError` in `y₁(t - 20)^(5/4)`.
 
 ```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
+abstols = 1.0 ./ 10.0 .^ (4:11)
+reltols = 1.0 ./ 10.0 .^ (1:8)
 
-setups = [Dict(:alg=>MethodOfSteps(BS3())),
-    Dict(:alg=>MethodOfSteps(Tsit5())),
-    Dict(:alg=>MethodOfSteps(RK4())),
-    Dict(:alg=>MethodOfSteps(DP5())),
-    Dict(:alg=>MethodOfSteps(OwrenZen3())),
-    Dict(:alg=>MethodOfSteps(OwrenZen4())),
-    Dict(:alg=>MethodOfSteps(OwrenZen5()))]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2)
-plot(wp)
+profile = NonstiffDDE(
+    coverage = :comprehensive,
+    outputs = (:endpoint, :dense),
+    fpsolve = NLFunctional(; max_iter = 1000),
+    exclude = [:bs5],
+    abstols = abstols,
+    reltols = reltols,
+    numruns = 10,
+    maxiters = Int(1e5),
+    timeout = 60.0,
+)
+report = autobenchmark(
+    prob, profile;
+    reference = sol,
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "WheldonKirkFinlay",
+    verbose = SciMLLogging.None(),
+)
 ```
 
-Both interpolation tests and tests of final error show similar results. `BS3` does quite well but only `OwrenZen4`, `OwrenZen5`, and `RK4` achieve interpolation errors of about 1e-5.
-
-### Low tolerances
-
-We repeat our tests at low tolerances.
+## Endpoint Work-Precision
 
 ```julia
-abstols = 1.0 ./ 10.0 .^ (8:11)
-reltols = 1.0 ./ 10.0 .^ (5:8)
-
-setups = [Dict(:alg=>MethodOfSteps(BS3())),
-    Dict(:alg=>MethodOfSteps(Tsit5())),
-    Dict(:alg=>MethodOfSteps(RK4())),
-    Dict(:alg=>MethodOfSteps(DP5())),
-    Dict(:alg=>MethodOfSteps(OwrenZen3())),
-    Dict(:alg=>MethodOfSteps(OwrenZen4())),
-    Dict(:alg=>MethodOfSteps(OwrenZen5()))]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final)
-plot(wp)
+for view in plot_views(report; lanes = (:endpoint,))
+    display(plot(view))
+end
 ```
+
+## Dense Interpolation Work-Precision
+
+Continuous $L^2$ error tests each solver interpolant over the integration
+interval.
 
 ```julia
-abstols = 1.0 ./ 10.0 .^ (8:11)
-reltols = 1.0 ./ 10.0 .^ (5:8)
-
-setups = [Dict(:alg=>MethodOfSteps(BS3())),
-    Dict(:alg=>MethodOfSteps(Tsit5())),
-    Dict(:alg=>MethodOfSteps(RK4())),
-    Dict(:alg=>MethodOfSteps(DP5())),
-    Dict(:alg=>MethodOfSteps(OwrenZen3())),
-    Dict(:alg=>MethodOfSteps(OwrenZen4())),
-    Dict(:alg=>MethodOfSteps(OwrenZen5()))]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2)
-plot(wp)
+for view in plot_views(report; lanes = (:dense_output,))
+    display(plot(view))
+end
 ```
 
-Out of the compared methods, `Tsit5`, `DP5`, and `OwrenZen5` seem to be the best methods for this problem at low tolerances, but also `OwrenZen4` performs similarly well. `OwrenZen5` and `OwrenZen4` can even achieve interpolation errors below 1e-9.
+## Summary
 
-## Lazy interpolants
-
-### High tolerances
-
-We compare the Verner methods, which use lazy interpolants, at high tolerances. As reference we include `OwrenZen4`.
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
-
-setups = [Dict(:alg=>MethodOfSteps(Vern6())),
-    Dict(:alg=>MethodOfSteps(Vern7())),
-    Dict(:alg=>MethodOfSteps(Vern8())),
-    Dict(:alg=>MethodOfSteps(Vern9())),
-    Dict(:alg=>MethodOfSteps(OwrenZen4()))]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final)
-plot(wp)
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report; error_floor = 1e-13))
 ```
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
-
-setups = [Dict(:alg=>MethodOfSteps(Vern6())),
-    Dict(:alg=>MethodOfSteps(Vern7())),
-    Dict(:alg=>MethodOfSteps(Vern8())),
-    Dict(:alg=>MethodOfSteps(Vern9())),
-    Dict(:alg=>MethodOfSteps(OwrenZen4()))]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2)
-plot(wp)
-```
-
-### Low tolerances
-
-We repeat these tests and compare the Verner methods also at low tolerances.
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (8:11)
-reltols = 1.0 ./ 10.0 .^ (5:8)
-
-setups = [Dict(:alg=>MethodOfSteps(Vern6())),
-    Dict(:alg=>MethodOfSteps(Vern7())),
-    Dict(:alg=>MethodOfSteps(Vern8())),
-    Dict(:alg=>MethodOfSteps(Vern9())),
-    Dict(:alg=>MethodOfSteps(OwrenZen4()))]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final)
-plot(wp)
-```
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (8:11)
-reltols = 1.0 ./ 10.0 .^ (5:8)
-
-setups = [Dict(:alg=>MethodOfSteps(Vern6())),
-    Dict(:alg=>MethodOfSteps(Vern7())),
-    Dict(:alg=>MethodOfSteps(Vern8())),
-    Dict(:alg=>MethodOfSteps(Vern9())),
-    Dict(:alg=>MethodOfSteps(OwrenZen4()))]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2)
-plot(wp)
-```
-
-It seems `Vern6` and `Vern7` are both well suited for the problem at low tolerances and outperform `OwrenZen4`, whereas at high tolerances `OwrenZen4` is more efficient.
 
 ```julia, echo = false
 using SciMLBenchmarks

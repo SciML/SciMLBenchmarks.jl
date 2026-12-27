@@ -5,7 +5,7 @@ author: Chris Rackauckas
 
 ```julia
 using OrdinaryDiffEq, DiffEqDevTools, Sundials, ModelingToolkit, ODEInterfaceDiffEq,
-      Plots, DASSL, DASKR
+      Plots, DASSL, DASKR, SciMLLogging
 using OrdinaryDiffEqBDF, OrdinaryDiffEqFIRK, OrdinaryDiffEqRosenbrock, OrdinaryDiffEqSDIRK
 using LinearAlgebra
 using ModelingToolkit: t_nounits as t, D_nounits as D
@@ -17,25 +17,23 @@ eqs = [D(y1) ~ p1*(y2+y1*(1-p2*y1-y2))
        D(y2) ~ (y3-(1+y1)*y2)/p1
        D(y3) ~ p3*(y1-y3)]
 @mtkcompile sys = System(eqs, t)
-mtkprob = ODEProblem(sys, [], (0.0, 30.0))
+mtkprob = ODEProblem(sys, [], (0.0, 30.0); warn_initialize_determined = false)
 daeprob = DAEProblem(
     sys, [D(y1)=>77.26935286375,
         D(y2)=>-0.012941633234114146,
-        D(y3)=>-0.322], (0.0, 30.0))
-odaeprob = ODEProblem(sys, [], (0.0, 30.0))
+        D(y3)=>-0.322], (0.0, 30.0); warn_initialize_determined = false)
+odaeprob = ODEProblem(sys, [], (0.0, 30.0); warn_initialize_determined = false)
 
-ode_ref_sol = solve(odaeprob, CVODE_BDF(), abstol = 1/10^14, reltol = 1/10^14);
-
-probs = [mtkprob, daeprob, odaeprob]
-refs = [ode_ref_sol, ode_ref_sol, ode_ref_sol];
+ode_ref_sol = solve(odaeprob, CVODE_BDF(), abstol = 1/10^14, reltol = 1/10^14)
 ```
 
 ## IDA Reference Solve (DAE form)
 
-IDA on the DAE formulation goes unstable near the end of integration
-(t ≈ 29.4 out of [0, 30]).  With the Sundials 7 C library (Sundials.jl v5)
-the error-test failure is not recoverable at high precision, so we use the
-ODE reference from CVODE_BDF above instead.
+IDA on the DAE formulation has gone unstable near the end of the integration
+(t ≈ 29.4 out of [0, 30]) with the Sundials 7 C library (Sundials.jl v5), so the
+ODE reference from CVODE_BDF above is used for all formulations. The solve below
+checks whether IDA reaches the end of the time span; in the latest run it returns
+`Success` with `t_final = 30.0`.
 
 ```julia
 try
@@ -51,127 +49,60 @@ end
 plot(ode_ref_sol)
 ```
 
-## High Tolerances
+The benchmark suite is generated automatically via `DiffEqDevTools.autobenchmark`
+with the `DAE` profile, pairing the `ODEProblem` (`mtkprob`) with the fully
+implicit `DAEProblem` (`daeprob`) against `ode_ref_sol`.
 
 ```julia
-abstols = 1.0 ./ 10.0 .^ (6:9)
-reltols = 1.0 ./ 10.0 .^ (2:5);
-setups = [Dict(:prob_choice => 1, :alg=>Rosenbrock23()),
-    Dict(:prob_choice => 1, :alg=>Rodas4()),
-    Dict(:prob_choice => 1, :alg=>FBDF()),
-    Dict(:prob_choice => 1, :alg=>QNDF()),
-    Dict(:prob_choice => 1, :alg=>rodas()),
-    Dict(:prob_choice => 1, :alg=>radau()),
-    Dict(:prob_choice => 1, :alg=>RadauIIA5()),
-    Dict(:prob_choice => 2, :alg=>DFBDF()),
-    Dict(:prob_choice => 2, :alg=>IDA())
-]
+abstols = 1.0 ./ 10.0 .^ (6:12)
+reltols = 1.0 ./ 10.0 .^ (2:8)
 
-wp = WorkPrecisionSet(probs, abstols, reltols, setups; print_names = true,
-    save_everystep = false, appxsol = refs, maxiters = Int(1e5), numruns = 10)
-plot(wp)
+profile = DAE(
+    coverage = :comprehensive,
+    outputs = (:endpoint, :dense),
+    external = :available,
+    reference_ids = (:rodas5p, :fbdf, :nordsieckbdf, :dfbdf, :dnordsieckbdf, :ida),
+    abstols = abstols,
+    reltols = reltols,
+    numruns = 10,
+    maxiters = Int(1e5),
+    timeout = 60.0,
+)
+report = autobenchmark(
+    mtkprob, profile;
+    dae_prob = daeprob,
+    reference = [ode_ref_sol, ode_ref_sol],
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "OregoDAE",
+    verbose = SciMLLogging.None(),
+)
 ```
+
+## Endpoint Work-Precision
 
 ```julia
-setups = [Dict(:prob_choice => 1, :alg=>Rosenbrock23()),
-    Dict(:prob_choice => 1, :alg=>Rodas4()),
-    Dict(:prob_choice => 2, :alg=>IDA()),
-    Dict(:prob_choice => 3, :alg=>Rosenbrock23()),
-    Dict(:prob_choice => 3, :alg=>Rodas4()),
-    Dict(:prob_choice => 3, :alg=>CVODE_BDF()),
-    Dict(:prob_choice => 3, :alg=>TRBDF2()),
-    Dict(:prob_choice => 3, :alg=>KenCarp4())
-]
-wp = WorkPrecisionSet(probs, abstols, reltols, setups;
-    save_everystep = false, appxsol = refs, maxiters = Int(1e5), numruns = 10)
-plot(wp)
+for view in plot_views(report; lanes = (:endpoint,))
+    display(plot(view))
+end
 ```
+
+## Dense Interpolation Work-Precision
+
+Continuous $L^2$ error tests each solver interpolant over the integration
+interval.
 
 ```julia
-abstols = 1.0 ./ 10.0 .^ (6:8)
-reltols = 1.0 ./ 10.0 .^ (2:4);
-setups = [Dict(:prob_choice => 3, :alg=>Rosenbrock23()),
-    Dict(:prob_choice => 3, :alg=>Rodas4()),
-    Dict(:prob_choice => 2, :alg=>IDA()),
-    Dict(:prob_choice => 2, :alg=>DASSL.dassl()),
-    Dict(:prob_choice => 2, :alg=>DASKR.daskr())
-]
-wp = WorkPrecisionSet(probs, abstols, reltols, setups;
-    save_everystep = false, appxsol = refs, maxiters = Int(1e5), numruns = 10)
-plot(wp)
+for view in plot_views(report; lanes = (:dense_output,))
+    display(plot(view))
+end
 ```
 
-### Timeseries Errors
+## Summary
 
-```julia
-abstols = 1.0 ./ 10.0 .^ (6:9)
-reltols = 1.0 ./ 10.0 .^ (2:5);
-setups = [Dict(:prob_choice => 1, :alg=>Rosenbrock23()),
-    Dict(:prob_choice => 1, :alg=>Rodas4()),
-    Dict(:prob_choice => 1, :alg=>FBDF()),
-    Dict(:prob_choice => 1, :alg=>QNDF()),
-    Dict(:prob_choice => 1, :alg=>rodas()),
-    Dict(:prob_choice => 1, :alg=>radau()),
-    Dict(:prob_choice => 1, :alg=>RadauIIA5()),
-    Dict(:prob_choice => 2, :alg=>DFBDF()),
-    Dict(:prob_choice => 2, :alg=>IDA())
-]
-gr()
-wp = WorkPrecisionSet(probs, abstols, reltols, setups; error_estimate = :l2,
-    save_everystep = false, appxsol = refs, maxiters = Int(1e5), numruns = 10)
-plot(wp)
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report; error_floor = 1e-13))
 ```
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (6:9)
-reltols = 1.0 ./ 10.0 .^ (2:5);
-setups = [Dict(:prob_choice => 1, :alg=>Rosenbrock23()),
-    Dict(:prob_choice => 1, :alg=>Rodas4()),
-    Dict(:prob_choice => 2, :alg=>IDA()),
-    Dict(:prob_choice => 3, :alg=>Rosenbrock23()),
-    Dict(:prob_choice => 3, :alg=>Rodas4()),
-    Dict(:prob_choice => 3, :alg=>CVODE_BDF()),
-    Dict(:prob_choice => 3, :alg=>TRBDF2()),
-    Dict(:prob_choice => 3, :alg=>KenCarp4())
-]
-wp = WorkPrecisionSet(probs, abstols, reltols, setups; error_estimate = :l2,
-    save_everystep = false, appxsol = refs, maxiters = Int(1e5), numruns = 10)
-plot(wp)
-```
-
-### Low Tolerances
-
-This is the speed at lower tolerances, measuring what's good when accuracy is needed.
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (7:12)
-reltols = 1.0 ./ 10.0 .^ (4:9)
-
-setups = [Dict(:prob_choice => 1, :alg=>Rodas5()),
-    Dict(:prob_choice => 3, :alg=>Rodas5()),
-    Dict(:prob_choice => 1, :alg=>Rodas4()),
-    Dict(:prob_choice => 3, :alg=>Rodas4()),
-    Dict(:prob_choice => 1, :alg=>FBDF()),
-    Dict(:prob_choice => 1, :alg=>QNDF()),
-    Dict(:prob_choice => 1, :alg=>rodas()),
-    Dict(:prob_choice => 1, :alg=>radau()),
-    Dict(:prob_choice => 1, :alg=>RadauIIA5()),
-    Dict(:prob_choice => 2, :alg=>DFBDF()),
-    Dict(:prob_choice => 2, :alg=>IDA())
-]
-gr()
-wp = WorkPrecisionSet(probs, abstols, reltols, setups;
-    save_everystep = false, appxsol = refs, maxiters = Int(1e5), numruns = 10)
-plot(wp)
-```
-
-```julia
-wp = WorkPrecisionSet(probs, abstols, reltols, setups; error_estimate = :l2,
-    save_everystep = false, appxsol = refs, maxiters = Int(1e5), numruns = 10)
-plot(wp)
-```
-
-### Conclusion
 
 ```julia, echo = false
 using SciMLBenchmarks

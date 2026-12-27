@@ -4,8 +4,10 @@ set -eo pipefail
 # Detect changed benchmark files and produce a JSON matrix for GHA.
 # Replicates the project-coalescing logic:
 #   - A changed .jmd file triggers a rebuild of just that file
-#   - A changed .toml file (Project.toml/Manifest.toml) triggers a rebuild of its entire benchmark directory
+#   - Any other changed file triggers a rebuild of its entire benchmark directory,
+#     with one target per .jmd file unless the directory sets split = false
 #   - If a directory is already being rebuilt, individual .jmd files in it are suppressed
+# An optional file or directory argument selects a target without diffing Git.
 #
 # Reads runner configuration from:
 #   1. benchmarks/<name>/benchmark_config.toml (per-benchmark override)
@@ -17,7 +19,23 @@ set -eo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/read-benchmark-config.sh"
 
-if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+# Shared files and every consuming page, for required-run selection.
+declare -A SHARED_FILE_CONSUMERS=(
+    ["benchmarks/ComplicatedPDE/Manifest.toml"]="benchmarks/ComplicatedPDE/Filament.jmd benchmarks/ComplicatedPDE/SpringBlockNonLinearResistance.jmd"
+    ["benchmarks/ComplicatedPDE/Project.toml"]="benchmarks/ComplicatedPDE/Filament.jmd benchmarks/ComplicatedPDE/SpringBlockNonLinearResistance.jmd"
+)
+
+if [[ $# -gt 0 ]]; then
+    target="${1%/}"
+    if [[ -d "${target}" && -f "${target}/Project.toml" ]]; then
+        CHANGED_FILES="${target}/Project.toml"
+    elif [[ -f "${target}" && "${target}" == *.jmd ]]; then
+        CHANGED_FILES="${target}"
+    else
+        echo "Invalid benchmark target: ${target}" >&2
+        exit 1
+    fi
+elif [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
     BASE_SHA="${GITHUB_BASE_REF}"
     git fetch origin "${BASE_SHA}" --depth=1 2>/dev/null || true
     CHANGED_FILES=$(git diff --name-only "origin/${BASE_SHA}...HEAD" -- 'benchmarks/' 2>/dev/null || true)
@@ -29,45 +47,18 @@ if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
         # yields exactly the PR's changes without requiring a merge base.
         CHANGED_FILES=$(git diff --name-only HEAD~1 HEAD -- 'benchmarks/' 2>/dev/null || true)
     fi
-else
-    # Push event: compare against the last commit that was successfully published
-    # to SciMLBenchmarksOutput. This makes change detection cumulative — if a
-    # previous master push run was cancelled (because rapid merges queue and
-    # GHA cancels queued runs), this run still picks up its changes.
-    #
-    # The output repo's build commits have format "build based on <SHA>" or
-    # "Published by build of: SciML/SciMLBenchmarks.jl@<SHA>". We fetch the
-    # most recent one and diff against that SHA.
-    LAST_BUILT_SHA=""
-    if command -v curl >/dev/null 2>&1; then
-        # Use GITHUB_TOKEN when available to bypass the 60-req/hour anonymous
-        # rate limit (the unauth limit is shared per IP across all GHA runners
-        # and gets hit easily — when it does, the API returns a JSON error,
-        # the SciMLBenchmarks.jl@<sha> grep finds nothing, pipefail trips, and
-        # `set -e` aborts the script before fallback can kick in).
-        AUTH_HEADER=()
-        if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-            AUTH_HEADER=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
-        fi
-        # Wrap in `|| true` so a non-matching grep (e.g. rate limited, network
-        # blip, or output repo briefly empty) cleanly falls through to the
-        # HEAD~1 fallback rather than aborting the whole workflow.
-        LAST_BUILT_SHA=$( { curl -s "${AUTH_HEADER[@]}" -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/SciML/SciMLBenchmarksOutput/commits?per_page=20" 2>/dev/null \
-            | grep -oE '"message":[^"]*"[^"]*"' \
-            | grep -oE 'SciMLBenchmarks\.jl@[a-f0-9]{40}' \
-            | head -1 \
-            | sed 's/SciMLBenchmarks\.jl@//'; } || true)
-    fi
-
-    if [[ -n "${LAST_BUILT_SHA}" ]] && git cat-file -e "${LAST_BUILT_SHA}^{commit}" 2>/dev/null; then
-        echo "Diffing against last published SHA: ${LAST_BUILT_SHA}" >&2
-        CHANGED_FILES=$(git diff --name-only "${LAST_BUILT_SHA}" HEAD -- 'benchmarks/' 2>/dev/null || true)
+elif [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+    if [[ -n "${PUSH_BASE_SHA:-}" ]] \
+        && [[ ! "${PUSH_BASE_SHA}" =~ ^0+$ ]] \
+        && git cat-file -e "${PUSH_BASE_SHA}^{commit}" 2>/dev/null; then
+        echo "Diffing against push event base SHA: ${PUSH_BASE_SHA}" >&2
+        CHANGED_FILES=$(git diff --name-only "${PUSH_BASE_SHA}" HEAD -- 'benchmarks/' 2>/dev/null || true)
     else
-        # Fallback: compare with parent commit (original behavior)
-        echo "Last published SHA not available; falling back to HEAD~1 diff" >&2
+        echo "Push event base SHA not available; falling back to HEAD~1 diff" >&2
         CHANGED_FILES=$(git diff --name-only HEAD~1 -- 'benchmarks/' 2>/dev/null || true)
     fi
+else
+    CHANGED_FILES=$(git diff --name-only HEAD~1 -- 'benchmarks/' 2>/dev/null || true)
 fi
 
 declare -A FILES     # .jmd file -> its project directory
@@ -87,8 +78,7 @@ find_project() {
 
 while IFS= read -r f; do
     [[ -z "${f}" ]] && continue
-    # Skip benchmark_config.toml changes — they don't trigger rebuilds
-    [[ "${f}" == */benchmark_config.toml ]] && continue
+    [[ "${f}" == *.jmd && ! -f "${f}" ]] && continue
     proj=$(find_project "$(dirname "${f}")")
     if [[ -z "${proj}" ]]; then
         echo "::warning::Unable to find project for ${f}"
@@ -97,7 +87,7 @@ while IFS= read -r f; do
 
     if [[ "${f}" == *.jmd ]]; then
         FILES["${f}"]="${proj}"
-    elif [[ "${f}" == *.toml ]]; then
+    else
         PROJECTS["${proj}"]=1
     fi
 done <<< "${CHANGED_FILES}"
@@ -108,7 +98,15 @@ BUILD_TARGETS=()
 
 if [[ ${#PROJECTS[@]} -gt 0 ]]; then
     for proj in "${!PROJECTS[@]}"; do
-        BUILD_TARGETS+=("${proj}")
+        if is_split_benchmark "${proj}"; then
+            shopt -s nullglob dotglob
+            for f in "${proj}"/*.jmd; do
+                [[ -f "${f}" ]] || continue
+                BUILD_TARGETS+=("${f}")
+            done
+        else
+            BUILD_TARGETS+=("${proj}")
+        fi
     done
 fi
 

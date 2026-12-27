@@ -1,5 +1,7 @@
 # This file assumes `dir` is the directory for the package! dir = @__DIR__() * "/.."
 
+include("markdown_pages.jl")
+
 dir = @__DIR__() * "/.."
 
 cp(joinpath(dir, "markdown"), joinpath(dir, "docs", "src"), force = true)
@@ -21,12 +23,11 @@ for folder in readdir(benchmarksdir)
             )
             try
                 filecontents = readlines(joinpath(benchmarksdir, folder, file))
-                title = filecontents[3][9:(end - 1)]
+                title, body = benchmark_page(filecontents, splitext(file)[1])
 
-                # Cut out the first 5 lines from the file to remove the Weave header stuff
                 open(joinpath(benchmarksdir, folder, file), "w") do output
                     println(output, "# $title")
-                    for line in Iterators.drop(filecontents, 4)
+                    for line in body
                         println(output, line)
                     end
                 end
@@ -45,6 +46,9 @@ end
 section_titles = [
     "MultiLanguage" => "Multi-Language Wrapper Benchmarks",
     "LinearSolve" => "Linear Solvers",
+    "LinearSolveGPU" => "Linear Solvers (GPU)",
+    "LinearSolveDistributed" => "Distributed Linear Solvers (MPI)",
+    "DiffEqGPU" => "GPU Ensemble Differential Equations (DiffEqGPU.jl)",
     "IntervalNonlinearProblem" => "Interval Rootfinding",
     "NonlinearProblem" => "Nonlinear Solvers",
     "AutomaticDifferentiation" => "Automatic Differentiation",
@@ -64,8 +68,9 @@ section_titles = [
     "NBodySimulator" => "N-Body Problem Benchmarks",
     "NonStiffSDE" => "Non-Stiff Stochastic Differential Equations (SDEs)",
     "StiffSDE" => "Stiff Stochastic Differential Equations (SDEs)",
+    "RODE" => "Random Ordinary Differential Equations (RODEs)",
     "NonStiffDDE" => "Non-Stiff Delay Differential Equations (DDEs)",
-    "StiffDDE" => "Stiff Delay Differential equations (DDEs)",
+    "StiffDDE" => "Stiff Delay Differential Equations (DDEs)",
     "Jumps" => "Jump Process Equations (Gillespie Benchmarks)",
     "HybridJumps" => "Hybrid (Time-Dependent) Jump Processes",
     "Optimization" => "Nonlinear Optimization Solver Benchmarks",
@@ -73,6 +78,8 @@ section_titles = [
     "GlobalOptimization" => "Global Optimization Benchmarks",
     "OptimizationFrameworks" => "Optimization Framework Benchmarks",
     "ParameterEstimation" => "Parameter Estimation and Inverse Problem Benchmarks",
+    "PSONeuralODE" => "Neural ODE Parameter Estimation with GPU-PSO",
+    "PSOBioPreDyn" => "BioPreDyn-bench Parameter Estimation with GPU-PSO",
     "BayesianInference" => "Bayesian Inference and Probabilistic Inverse Problem Benchmarks",
     "MethodOfLinesPDE" => "MethodOfLines.jl Partial Differential Equation (PDE) Formulations",
     "PINNErrorsVsTime" => "Physics-Informed Neural Network (Neural Network PDE Solver) Cost Function Benchmarks",

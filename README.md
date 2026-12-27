@@ -67,7 +67,7 @@ To cite the SciML Benchmarks, please cite the following:
  number = {1},
  pages = {},
  title = {DifferentialEquations.jl – A Performant and Feature-Rich Ecosystem for Solving Differential Equations in Julia},
- url = {https://app.dimensions.ai/details/publication/pub.1085583166 and http://openresearchsoftware.metajnl.com/articles/10.5334/jors.151/galley/245/download/},
+ url = {https://app.dimensions.ai/details/publication/pub.1085583166 and https://openresearchsoftware.metajnl.com/articles/10.5334/jors.151},
  volume = {5},
  year = {2017}
 }
@@ -267,6 +267,8 @@ Benchmarks run on self-hosted GitHub Actions runners. Each benchmark directory c
 
 Each benchmark directory can contain a `benchmark_config.toml` to specify which runner to use and the job timeout. If absent, defaults from `.github/benchmark_defaults.toml` apply.
 
+When a shared file changes or a folder is selected manually, each `.jmd` file runs in a separate job. Set `split = false` to run the whole folder in a single job, for example when its pages depend on each other. Changes confined to `.jmd` files select only those files. Each job uses the folder's runner, timeout (applied per job), Julia version, `setup.sh`, and Project/Manifest environment, and publishes to the same output paths.
+
 ```toml
 # CPU benchmark (default — no config file needed)
 runner = ["self-hosted", "benchmark"]
@@ -293,7 +295,7 @@ benchmarks/
     Project.toml
     DiffEqBayesLorenz.jmd
   ModelingToolkit/
-    setup.sh            # Configures JuliaHubRegistry
+    setup.sh            # Installs OpenModelica (omc)
     Project.toml
     ...
   NonStiffODE/
@@ -328,6 +330,12 @@ To generate all of the files in a folder, for example, run:
 ```julia
 SciMLBenchmarks.weave_folder(joinpath(pkgdir(SciMLBenchmarks),"benchmarks","NonStiffODE"))
 ```
+
+Weave workers inherit the caller's Julia thread pools and, on Julia 1.10 and
+later, its GC mark and sweep thread counts. Use
+`julia --gcthreads=N,M --project=. benchmark.jl <file-or-folder>` to configure
+the two GC counts from the CLI. Project-backed renders run in a fresh Julia
+process with the benchmark project active.
 
 To generate all of the notebooks, do:
 

@@ -25,9 +25,8 @@ and $\tau = 0.01$.
 
 This is the DDE analogue of the classic Robertson ODE problem. The extreme stiffness
 arises from the ratio $c/a = 7.5 \times 10^8$ between the fastest and slowest time
-scales. In the original RADAR5 formulation the problem is integrated up to $t = 10^{10}$,
-but this is currently not achievable with the method of steps approach in DelayDiffEq.jl.
-We benchmark on the interval $[0, 1]$ which already demonstrates the stiffness challenges.
+scales. In the original RADAR5 formulation the problem is integrated up to $t = 10^{10}$;
+here we benchmark on the interval $[0, 1]$.
 
 ## References
 
@@ -35,17 +34,20 @@ Guglielmi, N. and Hairer, E. (2001). Implementing Radau IIA methods for stiff de
 differential equations, Computing (67), pp. 1-12.
 
 ```julia
-using DelayDiffEq, DiffEqDevTools, DDEProblemLibrary, Plots
+using DelayDiffEq, DiffEqDevTools, DDEProblemLibrary, Plots, SciMLLogging
+using OrdinaryDiffEqCore: IController
+using OrdinaryDiffEqHighOrderRK, OrdinaryDiffEqLowOrderRK, OrdinaryDiffEqRosenbrock,
+    OrdinaryDiffEqSDIRK, OrdinaryDiffEqTsit5, OrdinaryDiffEqVerner
 import DDEProblemLibrary: prob_dde_RADAR5_robertson
 gr()
 ```
 
 ## Problem Setup
 
-We use a truncated time span of $[0, 1]$ for benchmarking:
+We use a truncated time span of $[0, 1]$ with initial step size `dt = 1e-6` for benchmarking:
 
 ```julia
-prob = remake(prob_dde_RADAR5_robertson; tspan = (0.0, 1.0))
+prob = remake(prob_dde_RADAR5_robertson; tspan = (0.0, 1.0), dt = 1e-6)
 ```
 
 ## Reference Solution
@@ -56,95 +58,60 @@ we use component-wise absolute tolerances to compute the reference solution:
 ```julia
 sol = solve(prob, MethodOfSteps(Rodas5P());
     reltol = 1e-14, abstol = [1e-14, 1e-20, 1e-14], dt = 1e-6)
-test_sol = TestSolution(sol)
 plot(sol; title = "Robertson DDE Solution (t ∈ [0, 1])")
 ```
 
-## High Tolerances
-
-### Rosenbrock methods
+The benchmark suite is generated automatically via `DiffEqDevTools.autobenchmark`
+with `StiffDDE`, wrapping loaded `OrdinaryDiffEq` Rosenbrock, SDIRK/ESDIRK, and
+explicit Runge-Kutta solvers with `MethodOfSteps`.
 
 ```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
+abstols = 1.0 ./ 10.0 .^ (4:11)
+reltols = 1.0 ./ 10.0 .^ (1:8)
 
-setups = [Dict(:alg => MethodOfSteps(Rosenbrock23())),
-    Dict(:alg => MethodOfSteps(Rodas4())),
-    Dict(:alg => MethodOfSteps(Rodas5())),
-    Dict(:alg => MethodOfSteps(Rodas5P()))]
-names = ["Rosenbrock23", "Rodas4", "Rodas5", "Rodas5P"]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final,
-    dt = 1e-6)
-plot(wp; title = "Robertson: Rosenbrock Methods (final error)")
+profile = StiffDDE(
+    coverage = :comprehensive,
+    outputs = (:endpoint, :dense),
+    include_explicit = true,
+    abstols = abstols,
+    reltols = reltols,
+    numruns = 10,
+    maxiters = Int(1e5),
+    timeout = 60.0,
+)
+report = autobenchmark(
+    prob, profile;
+    reference = sol,
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "Robertson",
+    verbose = SciMLLogging.None(),
+)
 ```
 
+## Endpoint Work-Precision
+
 ```julia
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2,
-    dt = 1e-6)
-plot(wp; title = "Robertson: Rosenbrock Methods (L2 error)")
+for view in plot_views(report; lanes = (:endpoint,))
+    display(plot(view))
+end
 ```
 
-### SDIRK methods
+## Dense Interpolation Work-Precision
+
+Continuous $L^2$ error tests each solver interpolant over the integration
+interval.
 
 ```julia
-setups = [Dict(:alg => MethodOfSteps(TRBDF2())),
-    Dict(:alg => MethodOfSteps(SDIRK2())),
-    Dict(:alg => MethodOfSteps(KenCarp4()))]
-names = ["TRBDF2", "SDIRK2", "KenCarp4"]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final,
-    dt = 1e-6)
-plot(wp; title = "Robertson: SDIRK Methods (final error)")
+for view in plot_views(report; lanes = (:dense_output,))
+    display(plot(view))
+end
 ```
 
-```julia
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2,
-    dt = 1e-6)
-plot(wp; title = "Robertson: SDIRK Methods (L2 error)")
-```
+## Summary
 
-### Stiff vs Non-Stiff Comparison
-
-```julia
-setups = [Dict(:alg => MethodOfSteps(Rodas5P())),
-    Dict(:alg => MethodOfSteps(TRBDF2())),
-    Dict(:alg => MethodOfSteps(KenCarp4())),
-    Dict(:alg => MethodOfSteps(Tsit5())),
-    Dict(:alg => MethodOfSteps(DP5()))]
-names = ["Rodas5P", "TRBDF2", "KenCarp4", "Tsit5", "DP5"]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e6), error_estimate = :final,
-    dt = 1e-6)
-plot(wp; title = "Robertson: Stiff vs Non-Stiff (final error)")
-```
-
-## Low Tolerances
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (8:11)
-reltols = 1.0 ./ 10.0 .^ (5:8)
-
-setups = [Dict(:alg => MethodOfSteps(Rosenbrock23())),
-    Dict(:alg => MethodOfSteps(Rodas4())),
-    Dict(:alg => MethodOfSteps(Rodas5())),
-    Dict(:alg => MethodOfSteps(Rodas5P())),
-    Dict(:alg => MethodOfSteps(TRBDF2())),
-    Dict(:alg => MethodOfSteps(KenCarp4()))]
-names = ["Rosenbrock23", "Rodas4", "Rodas5", "Rodas5P", "TRBDF2", "KenCarp4"]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final,
-    dt = 1e-6)
-plot(wp; title = "Robertson: Low Tolerances (final error)")
-```
-
-```julia
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2,
-    dt = 1e-6)
-plot(wp; title = "Robertson: Low Tolerances (L2 error)")
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report; error_floor = 1e-13))
 ```
 
 ```julia, echo = false

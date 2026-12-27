@@ -11,27 +11,27 @@ Cultures of Pseudomonas Putida IsoF By Use of ELISA and UHPLC/qTOF-MS-derived Me
 and Mathematical Models", Analytical and Bioanalytical Chemistry, 2014.
 
 ```julia
-using DelayDiffEq, DiffEqDevTools, DDEProblemLibrary, Plots
+using DelayDiffEq, DiffEqDevTools, DDEProblemLibrary, Plots, SciMLLogging
+using OrdinaryDiffEqHighOrderRK, OrdinaryDiffEqLowOrderRK, OrdinaryDiffEqRosenbrock, OrdinaryDiffEqSDIRK,
+    OrdinaryDiffEqTsit5, OrdinaryDiffEqVerner
 import DDEProblemLibrary: prob_dde_qs
 gr()
 
-sol = solve(prob_dde_qs, MethodOfSteps(Vern9(); fpsolve = NLFunctional(; max_iter = 1000));
-    reltol = 1e-14, abstol = 1e-14)
+sol = solve(prob_dde_qs, MethodOfSteps(Vern9()); reltol = 1e-14, abstol = 1e-14)
 plot(sol)
 ```
 
 Particularly, we are interested in the third, low-level component of the system:
 
 ```julia
-sol = solve(prob_dde_qs, MethodOfSteps(Vern9(); fpsolve = NLFunctional(; max_iter = 1000));
-    reltol = 1e-14, abstol = 1e-14, save_idxs = 3)
-test_sol = TestSolution(sol)
-plot(sol)
+ref_sol = solve(prob_dde_qs, MethodOfSteps(Vern9()); reltol = 1e-14, abstol = 1e-14,
+    save_idxs = 3)
+plot(ref_sol)
 ```
 
 ## Qualitative comparisons
 
-First we compare the quality of the solution's third component for different algorithms, using the default tolerances.
+First we compare the quality of the solution's third component for different algorithms.
 
 ### RK methods
 
@@ -147,209 +147,83 @@ scatter!(p, sol.t, sol.u)
 p
 ```
 
-## Qualitative comparisons
+## Quantitative comparisons
 
-Now we compare these methods quantitatively.
-
-### High tolerances
-
-#### RK methods
-
-We start with RK methods at high tolerances.
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
-
-setups = [Dict(:alg=>MethodOfSteps(BS3())),
-    Dict(:alg=>MethodOfSteps(Tsit5())),
-    Dict(:alg=>MethodOfSteps(RK4())),
-    Dict(:alg=>MethodOfSteps(DP5())),
-    Dict(:alg=>MethodOfSteps(OwrenZen3())),
-    Dict(:alg=>MethodOfSteps(OwrenZen4())),
-    Dict(:alg=>MethodOfSteps(OwrenZen5()))]
-wp = WorkPrecisionSet(prob_dde_qs, abstols, reltols, setups;
-    save_idxs = 3, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final)
-plot(wp)
-```
-
-We also compare interpolation errors:
+The benchmark suite is generated automatically via `DiffEqDevTools.autobenchmark`
+with `StiffDDE(include_explicit = true)`, wrapping loaded `OrdinaryDiffEq`
+Rosenbrock, SDIRK/ESDIRK, and explicit Runge-Kutta solvers with `MethodOfSteps`.
+Because `autobenchmark` does not expose `save_idxs` directly as a keyword
+argument, we pass `prob_u3 = remake(prob_dde_qs; save_idxs = 3)` so every solver
+in both the endpoint and dense lanes evaluates and compares the third component.
 
 ```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
+prob_u3 = remake(prob_dde_qs; save_idxs = 3)
+abstols = 1.0 ./ 10.0 .^ (4:11)
+reltols = 1.0 ./ 10.0 .^ (1:8)
 
-setups = [Dict(:alg=>MethodOfSteps(BS3())),
-    Dict(:alg=>MethodOfSteps(Tsit5())),
-    Dict(:alg=>MethodOfSteps(RK4())),
-    Dict(:alg=>MethodOfSteps(DP5())),
-    Dict(:alg=>MethodOfSteps(OwrenZen3())),
-    Dict(:alg=>MethodOfSteps(OwrenZen4())),
-    Dict(:alg=>MethodOfSteps(OwrenZen5()))]
-wp = WorkPrecisionSet(prob_dde_qs, abstols, reltols, setups;
-    save_idxs = 3, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2)
-plot(wp)
+profile = StiffDDE(
+    coverage = :comprehensive,
+    outputs = (:endpoint, :dense),
+    include_explicit = true,
+    abstols = abstols,
+    reltols = reltols,
+    numruns = 10,
+    maxiters = Int(1e5),
+    timeout = 60.0,
+)
+report = autobenchmark(
+    prob_u3, profile;
+    reference = ref_sol,
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "QuorumSensing",
+    verbose = SciMLLogging.None(),
+)
 ```
 
-And the maximal interpolation error:
+### Endpoint Work-Precision
 
 ```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
-
-setups = [Dict(:alg=>MethodOfSteps(BS3())),
-    Dict(:alg=>MethodOfSteps(Tsit5())),
-    Dict(:alg=>MethodOfSteps(RK4())),
-    Dict(:alg=>MethodOfSteps(DP5())),
-    Dict(:alg=>MethodOfSteps(OwrenZen3())),
-    Dict(:alg=>MethodOfSteps(OwrenZen4())),
-    Dict(:alg=>MethodOfSteps(OwrenZen5()))]
-wp = WorkPrecisionSet(prob_dde_qs, abstols, reltols, setups;
-    save_idxs = 3, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L∞)
-plot(wp)
+for view in plot_views(report; lanes = (:endpoint,))
+    display(plot(view))
+end
 ```
 
-Since the correct solution is in the range of 1e-7, we see that most solutions, even at the lower end of tested tolerances, always lead to relative maximal interpolation errors of at least 1e-1 (and usually worse). `RK4` performs slightly better with relative maximal errors of at least 1e-2. This matches our qualitative analysis above.
+### Dense Interpolation Work-Precision
 
-#### Rosenbrock methods
-
-We repeat these tests with Rosenbrock methods, and include `RK4` as reference.
+Continuous $L^2$ error tests each solver interpolant over the integration
+interval.
 
 ```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
-
-setups = [Dict(:alg=>MethodOfSteps(Rosenbrock23())),
-    Dict(:alg=>MethodOfSteps(Rosenbrock32())),
-    Dict(:alg=>MethodOfSteps(Rodas4())),
-    Dict(:alg=>MethodOfSteps(RK4()))]
-wp = WorkPrecisionSet(prob_dde_qs, abstols, reltols, setups;
-    save_idxs = 3, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final)
-plot(wp)
+for view in plot_views(report; lanes = (:dense_output,))
+    display(plot(view))
+end
 ```
 
-```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
+The errors in these diagrams are absolute errors of the third component, so they are best read against its scale in the reference solution, printed below. The model guards only against negative $u_1$ and $u_4$. The chunk below solves the problem with `Tsit5` at the loosest tolerance pair of the diagrams above, with and without `constrained = true`, and prints each solve's return code, the smallest value of the third component and when it occurs, and the largest magnitude of the third component.
 
-setups = [Dict(:alg=>MethodOfSteps(Rosenbrock23())),
-    Dict(:alg=>MethodOfSteps(Rosenbrock32())),
-    Dict(:alg=>MethodOfSteps(Rodas4())),
-    Dict(:alg=>MethodOfSteps(RK4()))]
-wp = WorkPrecisionSet(prob_dde_qs, abstols, reltols, setups;
-    save_idxs = 3, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2)
-plot(wp)
+```julia, wrap = false
+println("Largest |u₃| in the reference solution: ", round(maximum(abs, ref_sol.u); sigdigits = 3))
+for (label, alg) in (("Tsit5", MethodOfSteps(Tsit5())), ("Tsit5, constrained", MethodOfSteps(Tsit5(); constrained = true)))
+    dsol = solve(prob_dde_qs, alg; abstol = abstols[1], reltol = reltols[1], maxiters = Int(1.0e5))
+    u3 = dsol[3, :]
+    k = argmin(u3)
+    largest = maximum(abs, u3)
+    println(
+        "$label at abstol = $(abstols[1]), reltol = $(reltols[1]): retcode $(dsol.retcode), ",
+        "smallest u₃ = $(round(u3[k]; sigdigits = 3)) at t = $(round(dsol.t[k]; sigdigits = 4)), ",
+        "largest |u₃| = $(round(largest; sigdigits = 3))"
+    )
+end
 ```
 
-```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
+## Summary
 
-setups = [Dict(:alg=>MethodOfSteps(Rosenbrock23())),
-    Dict(:alg=>MethodOfSteps(Rosenbrock32())),
-    Dict(:alg=>MethodOfSteps(Rodas4())),
-    Dict(:alg=>MethodOfSteps(RK4()))]
-wp = WorkPrecisionSet(prob_dde_qs, abstols, reltols, setups;
-    save_idxs = 3, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L∞)
-plot(wp)
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report))
 ```
-
-Out of the tested Rosenbrock methods `Rodas4` and `Rosenbrock23` perform best at high tolerances.
-
-#### Lazy interpolants
-
-Finally we test the Verner methods with lazy interpolants, and include `Rosenbrock23` as reference.
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
-
-setups = [Dict(:alg=>MethodOfSteps(Vern6())),
-    Dict(:alg=>MethodOfSteps(Vern7())),
-    Dict(:alg=>MethodOfSteps(Vern8())),
-    Dict(:alg=>MethodOfSteps(Vern9())),
-    Dict(:alg=>MethodOfSteps(Rosenbrock23()))]
-wp = WorkPrecisionSet(prob_dde_qs, abstols, reltols, setups;
-    save_idxs = 3, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final)
-plot(wp)
-```
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
-
-setups = [Dict(:alg=>MethodOfSteps(Vern6())),
-    Dict(:alg=>MethodOfSteps(Vern7())),
-    Dict(:alg=>MethodOfSteps(Vern8())),
-    Dict(:alg=>MethodOfSteps(Vern9())),
-    Dict(:alg=>MethodOfSteps(Rosenbrock23()))]
-wp = WorkPrecisionSet(prob_dde_qs, abstols, reltols, setups;
-    save_idxs = 3, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2)
-plot(wp)
-```
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
-
-setups = [Dict(:alg=>MethodOfSteps(Vern6())),
-    Dict(:alg=>MethodOfSteps(Vern7())),
-    Dict(:alg=>MethodOfSteps(Vern8())),
-    Dict(:alg=>MethodOfSteps(Vern9())),
-    Dict(:alg=>MethodOfSteps(Rosenbrock23()))]
-wp = WorkPrecisionSet(prob_dde_qs, abstols, reltols, setups;
-    save_idxs = 3, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L∞)
-plot(wp)
-```
-
-All in all, at high tolerances `Rodas5` and `Rosenbrock23` are the best methods for solving this stiff DDE.
-
-### Low tolerances
-
-#### Rosenbrock methods
-
-We repeat our tests of Rosenbrock methods `Rosenbrock23` and `Rodas5` at low tolerances:
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (8:11)
-reltols = 1.0 ./ 10.0 .^ (5:8)
-
-setups = [Dict(:alg=>MethodOfSteps(Rosenbrock23())),
-    Dict(:alg=>MethodOfSteps(Rodas4())),
-    Dict(:alg=>MethodOfSteps(Rodas5()))]
-wp = WorkPrecisionSet(prob_dde_qs, abstols, reltols, setups;
-    save_idxs = 3, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final)
-plot(wp)
-```
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (8:11)
-reltols = 1.0 ./ 10.0 .^ (5:8)
-
-setups = [Dict(:alg=>MethodOfSteps(Rosenbrock23())),
-    Dict(:alg=>MethodOfSteps(Rodas4())),
-    Dict(:alg=>MethodOfSteps(Rodas5()))]
-wp = WorkPrecisionSet(prob_dde_qs, abstols, reltols, setups;
-    save_idxs = 3, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2)
-plot(wp)
-```
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (8:11)
-reltols = 1.0 ./ 10.0 .^ (5:8)
-
-setups = [Dict(:alg=>MethodOfSteps(Rosenbrock23())),
-    Dict(:alg=>MethodOfSteps(Rodas4())),
-    Dict(:alg=>MethodOfSteps(Rodas5()))]
-wp = WorkPrecisionSet(prob_dde_qs, abstols, reltols, setups;
-    save_idxs = 3, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L∞)
-plot(wp)
-```
-
-Thus at low tolerances `Rodas5` outperforms `Rosenbrock23`.
 
 ```julia, echo = false
 using SciMLBenchmarks
 SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder], WEAVE_ARGS[:file])
 ```
-

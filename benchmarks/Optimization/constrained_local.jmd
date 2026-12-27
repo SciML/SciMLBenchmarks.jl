@@ -1,0 +1,600 @@
+---
+title: Nonlinear Local Optimization — Constrained Suite
+author: SciMLBenchmarks.jl Contributors
+---
+
+This benchmark evaluates Julia nonlinearly constrained local optimization solvers across
+8 classic test problems covering nonlinear inequalities, nonlinear equalities, mixed
+constraints, box bounds, and a 20-variable hanging chain (catenary) problem.
+
+All constraints are expressed in canonical form so every constrained solver package
+(`OptimizationIpopt`, `OptimizationMadNLP`, `OptimizationNLopt`, and
+`OptimizationOptimJL.IPNewton`) receives the identical problem formulation:
+
+- Inequalities: $g(x) \le 0$ (`lcons = -Inf, ucons = 0.0`)
+- Equalities: $h(x) = 0$ (`lcons = 0.0, ucons = 0.0`)
+
+All objectives and constraints use `Optimization.AutoForwardDiff()`. Solvers are discovered
+automatically via `SciMLBenchmarkTools.autobenchmark` and
+`SciMLBenchmarkTools.benchmark_plan` with
+`LocalOptimization(coverage = :comprehensive, include_derivative_free = true)`.
+
+> Note on solver availability and capabilities: `OptimizationLBFGSB` handles general
+> nonlinear constraints through an internal augmented-Lagrangian wrapper
+> (`allowsconstraints(::LBFGSB) = true`). `OptimizationPRIMA` is omitted because
+> `PRIMA_jll` ships `libprimac.so` requiring an executable stack, which fails `dlopen`
+> on glibc 2.41+ Linux runners.
+
+```julia
+using Optimization, OptimizationIpopt, OptimizationLBFGSB, OptimizationMadNLP,
+    OptimizationNLopt, OptimizationOptimJL, OptimizationOptimisers,
+    OptimizationPolyalgorithms, SimpleOptimization,
+    ForwardDiff, LinearAlgebra, Statistics, Printf, Logging, Plots,
+    SciMLBenchmarkTools
+
+include(joinpath(isdefined(Main, :WEAVE_ARGS) ? WEAVE_ARGS[:folder] : @__DIR__,
+    "reference_tools.jl"))
+
+const AD = Optimization.AutoForwardDiff()
+
+function quiet_call(f)
+    redirect_stdout(devnull) do
+        Logging.with_logger(Logging.NullLogger()) do
+            return f()
+        end
+    end
+end
+
+function silent_autobenchmark(prob, profile; kw...)
+    return quiet_call(() -> autobenchmark(prob, profile; kw...))
+end
+
+function max_violation(prob, x)
+    viol = 0.0
+    if prob.lb !== nothing
+        for i in eachindex(x)
+            isfinite(prob.lb[i]) && (viol = max(viol, prob.lb[i] - x[i]))
+        end
+    end
+    if prob.ub !== nothing
+        for i in eachindex(x)
+            isfinite(prob.ub[i]) && (viol = max(viol, x[i] - prob.ub[i]))
+        end
+    end
+    if prob.f.cons !== nothing && prob.lcons !== nothing && prob.ucons !== nothing
+        res = similar(prob.lcons, float(eltype(x)))
+        prob.f.cons(res, x, prob.p)
+        for j in eachindex(res)
+            isfinite(prob.lcons[j]) && (viol = max(viol, prob.lcons[j] - res[j]))
+            isfinite(prob.ucons[j]) && (viol = max(viol, res[j] - prob.ucons[j]))
+        end
+    end
+    return viol
+end
+```
+
+## Problem Definitions
+
+Notes on specific formulations:
+
+- **HS71**: Uses the strictly interior starting point `[2.0, 4.0, 4.0, 2.0]` so that
+  log-barrier interior-point methods such as `Optim.IPNewton()` start cleanly without
+  hitting a boundary singularity (the classic Hock-Schittkowski boundary start
+  `[1, 5, 5, 1]` causes `IPNewton` to produce `NaN`). In IEEE Float64, `Ipopt`, `MadNLP`,
+  and `IPNewton` all converge to $f^* \approx 17.0140172892$, which agrees with the
+  published value $17.0140173$ to its printed digits.
+- **Catenary (`n = 20`)**: 10 interior nodes $(x_i, y_i)$ suspended between $(0, 0)$ and
+  $(1, 0)$ with 11 fixed segment-length equality constraints of length
+  $L_{\mathrm{seg}} = 1.4 / 11$, minimizing discrete gravitational potential energy.
+
+```julia
+# 1. HS71 (n=4, 1 ineq + 1 eq + bounds)
+hs71_f(x, p) = x[1] * x[4] * (x[1] + x[2] + x[3]) + x[3]
+function hs71_cons(res, x, p)
+    res[1] = 25.0 - x[1] * x[2] * x[3] * x[4]
+    res[2] = x[1]^2 + x[2]^2 + x[3]^2 + x[4]^2 - 40.0
+    return nothing
+end
+prob_hs71 = OptimizationProblem(
+    OptimizationFunction(hs71_f, AD; cons = hs71_cons),
+    [2.0, 4.0, 4.0, 2.0];
+    lb = fill(1.0, 4), ub = fill(5.0, 4),
+    lcons = [-Inf, 0.0], ucons = [0.0, 0.0],
+)
+
+# 2. Rosen-Suzuki (n=4, 3 quadratic ineqs)
+rosen_suzuki_f(x, p) = x[1]^2 + x[2]^2 + 2 * x[3]^2 + x[4]^2 - 5 * x[1] - 5 * x[2] - 21 * x[3] + 7 * x[4]
+function rosen_suzuki_cons(res, x, p)
+    res[1] = x[1]^2 + x[2]^2 + x[3]^2 + x[4]^2 + x[1] - x[2] + x[3] - x[4] - 8.0
+    res[2] = x[1]^2 + 2 * x[2]^2 + x[3]^2 + 2 * x[4]^2 - x[1] - x[4] - 10.0
+    res[3] = 2 * x[1]^2 + x[2]^2 + x[3]^2 + 2 * x[1] - x[2] - x[4] - 5.0
+    return nothing
+end
+prob_rs = OptimizationProblem(
+    OptimizationFunction(rosen_suzuki_f, AD; cons = rosen_suzuki_cons),
+    zeros(4);
+    lcons = fill(-Inf, 3), ucons = zeros(3),
+)
+
+# 3. HS100 (n=7, 4 nonlinear ineqs)
+function hs100_f(x, p)
+    return (x[1] - 10)^2 + 5 * (x[2] - 12)^2 + x[3]^4 + 3 * (x[4] - 11)^2 +
+           10 * x[5]^6 + 7 * x[6]^2 + x[7]^4 - 4 * x[6] * x[7] - 10 * x[6] - 8 * x[7]
+end
+function hs100_cons(res, x, p)
+    res[1] = 2 * x[1]^2 + 3 * x[2]^4 + x[3] + 4 * x[4]^2 + 5 * x[5] - 127.0
+    res[2] = 7 * x[1] + 3 * x[2] + 10 * x[3]^2 + x[4] - x[5] - 282.0
+    res[3] = 23 * x[1] + x[2]^2 + 6 * x[6]^2 - 8 * x[7] - 196.0
+    res[4] = 4 * x[1]^2 + x[2]^2 - 3 * x[1] * x[2] + 2 * x[3]^2 + 5 * x[6] - 11 * x[7]
+    return nothing
+end
+prob_hs100 = OptimizationProblem(
+    OptimizationFunction(hs100_f, AD; cons = hs100_cons),
+    [1.0, 2.0, 0.0, 4.0, 0.0, 1.0, 1.0];
+    lcons = fill(-Inf, 4), ucons = zeros(4),
+)
+
+# 4. HS77 (n=5, 2 nonlinear eqs)
+function hs77_f(x, p)
+    return (x[1] - 1)^2 + (x[1] - x[2])^2 + (x[3] - 1)^2 + (x[4] - 1)^4 + (x[5] - 1)^6
+end
+function hs77_cons(res, x, p)
+    res[1] = x[1]^2 * x[4] + sin(x[4] - x[5]) - 2 * sqrt(2)
+    res[2] = x[2] + x[3]^4 * x[4]^2 - (8 + sqrt(2))
+    return nothing
+end
+prob_hs77 = OptimizationProblem(
+    OptimizationFunction(hs77_f, AD; cons = hs77_cons),
+    fill(2.0, 5);
+    lcons = zeros(2), ucons = zeros(2),
+)
+
+# 5. HS78 (n=5, 3 nonlinear eqs)
+hs78_f(x, p) = prod(x)
+function hs78_cons(res, x, p)
+    res[1] = sum(abs2, x) - 10.0
+    res[2] = x[2] * x[3] - 5 * x[4] * x[5]
+    res[3] = x[1]^3 + x[2]^3 + 1.0
+    return nothing
+end
+prob_hs78 = OptimizationProblem(
+    OptimizationFunction(hs78_f, AD; cons = hs78_cons),
+    [-2.0, 1.5, 2.0, -1.0, -1.0];
+    lcons = zeros(3), ucons = zeros(3),
+)
+
+# 6. HS80 (n=5, 3 nonlinear eqs + bounds)
+hs80_f(x, p) = exp(prod(x))
+prob_hs80 = OptimizationProblem(
+    OptimizationFunction(hs80_f, AD; cons = hs78_cons),
+    [-2.0, 2.0, 2.0, -1.0, -1.0];
+    lb = [-2.3, -2.3, -3.2, -3.2, -3.2], ub = [2.3, 2.3, 3.2, 3.2, 3.2],
+    lcons = zeros(3), ucons = zeros(3),
+)
+
+# 7. HS26 (n=3, 1 nonlinear eq)
+hs26_f(x, p) = (x[1] - x[2])^2 + (x[2] - x[3])^4
+function hs26_cons(res, x, p)
+    res[1] = (1 + x[2]^2) * x[1] + x[3]^4 - 3.0
+    return nothing
+end
+prob_hs26 = OptimizationProblem(
+    OptimizationFunction(hs26_f, AD; cons = hs26_cons),
+    [-2.6, 2.0, 2.0];
+    lcons = [0.0], ucons = [0.0],
+)
+
+# 8. Catenary / Hanging Chain (n=20, 11 nonlinear segment-length eqs)
+const CAT_M = 10
+const CAT_L = 1.4 / (CAT_M + 1)
+function catenary_f(x, p)
+    s = zero(eltype(x))
+    y_prev = zero(eltype(x))
+    for i in 1:CAT_M
+        yi = x[2i]
+        s += 0.5 * (y_prev + yi)
+        y_prev = yi
+    end
+    return s + 0.5 * y_prev
+end
+function catenary_cons(res, x, p)
+    xp, yp = zero(eltype(x)), zero(eltype(x))
+    for i in 1:CAT_M
+        xi, yi = x[2i - 1], x[2i]
+        res[i] = (xi - xp)^2 + (yi - yp)^2 - CAT_L^2
+        xp, yp = xi, yi
+    end
+    res[CAT_M + 1] = (1.0 - xp)^2 + yp^2 - CAT_L^2
+    return nothing
+end
+cat_x0 = Float64[]
+for i in 1:CAT_M
+    t = i / (CAT_M + 1)
+    push!(cat_x0, t, -0.4 * sin(pi * t))
+end
+prob_cat = OptimizationProblem(
+    OptimizationFunction(catenary_f, AD; cons = catenary_cons),
+    cat_x0;
+    lcons = zeros(CAT_M + 1), ucons = zeros(CAT_M + 1),
+)
+
+```
+
+## Reference Optima
+
+The reference objective values do not come from any solver in the comparison. Each
+active set is stated explicitly and `kkt_reference` solves the resulting KKT system by
+Newton's method in 256-bit `BigFloat` arithmetic (derivatives from `ForwardDiff`).
+`validate_reference` then requires a KKT residual below $10^{-30}$, the correct sign of
+every inequality and bound multiplier, feasibility of everything held inactive, and a
+positive definite Hessian of the Lagrangian on the tangent space of the active
+constraints. The seeds are the rounded published solutions (the catenary uses its own
+starting chain). The objective of `HS26` is a sum of even powers that vanishes at the
+feasible point $(1, 1, 1)$, so its optimum is exactly $0$. The computed values are also
+compared with the published optima of Hock and Schittkowski (1981) to their printed digits.
+
+```julia
+reference(prob; kw...) = validate_reference(prob, kkt_reference(prob; kw...))
+
+ref_hs71 = reference(prob_hs71; seed = [1.0, 4.743, 3.8211, 1.3794],
+    active_cons = [1, 2], active_bounds = Dict(1 => :lower))
+ref_rs = reference(prob_rs; seed = [0.0, 1.0, 2.0, -1.0], active_cons = [1, 3])
+ref_hs100 = reference(
+    prob_hs100;
+    seed = [2.330499, 1.951372, -0.4775414, 4.365726, -0.624487, 1.038131, 1.594227],
+    active_cons = [1, 4],
+)
+ref_hs77 = reference(
+    prob_hs77; seed = [1.166172, 1.182111, 1.380257, 1.506036, 0.6109203],
+    active_cons = [1, 2],
+)
+ref_hs78 = reference(
+    prob_hs78; seed = [-1.717143, 1.595709, 1.827247, -0.7636413, -0.7636439],
+    active_cons = [1, 2, 3],
+)
+ref_hs80 = reference(
+    prob_hs80; seed = [-1.717143, 1.595709, 1.827247, -0.7636413, -0.7636439],
+    active_cons = [1, 2, 3],
+)
+ref_cat = reference(prob_cat; active_cons = collect(1:(CAT_M + 1)))
+
+for (ref, published) in (
+        (ref_hs71, 17.0140173), (ref_rs, -44.0), (ref_hs100, 680.6300573),
+        (ref_hs77, 0.2415051288), (ref_hs78, -2.91970041), (ref_hs80, 0.0539498478),
+    )
+    abs(Float64(ref.fstar) - published) <= 1.0e-7 * max(1.0, abs(published)) ||
+        error("reference $(Float64(ref.fstar)) disagrees with published value $published")
+end
+abs(Float64(ref_hs71.fstar) - 17.014017289156302) < 1.0e-12 ||
+    error("HS71 reference moved: $(Float64(ref_hs71.fstar))")
+max_violation(prob_hs26, ones(3)) <= 1.0e-12 && hs26_f(ones(3), nothing) == 0.0 ||
+    error("HS26 optimum (1, 1, 1) is not feasible with zero objective")
+
+constrained_problems = [
+    (name = "HS71 (n=4)", prob = prob_hs71, fstar = Float64(ref_hs71.fstar)),
+    (name = "RosenSuzuki (n=4)", prob = prob_rs, fstar = Float64(ref_rs.fstar)),
+    (name = "HS100 (n=7)", prob = prob_hs100, fstar = Float64(ref_hs100.fstar)),
+    (name = "HS77 (n=5)", prob = prob_hs77, fstar = Float64(ref_hs77.fstar)),
+    (name = "HS78 (n=5)", prob = prob_hs78, fstar = Float64(ref_hs78.fstar)),
+    (name = "HS80 (n=5)", prob = prob_hs80, fstar = Float64(ref_hs80.fstar)),
+    (name = "HS26 (n=3)", prob = prob_hs26, fstar = 0.0),
+    (name = "Catenary (n=20)", prob = prob_cat, fstar = Float64(ref_cat.fstar)),
+]
+```
+
+```julia; echo = false; wrap = false; results = "md2html"
+io = IOBuffer()
+println(io, "| Problem | n | Eq | Ineq | Box bounds | Reference f* |")
+println(io, "|:--|--:|--:|--:|:--|--:|")
+for item in constrained_problems
+    p = item.prob
+    n_eq = count(i -> p.lcons[i] == p.ucons[i], eachindex(p.lcons))
+    n_in = length(p.lcons) - n_eq
+    has_b = p.lb !== nothing || p.ub !== nothing
+    @printf(io, "| %s | %d | %d | %d | %s | %.12g |\n",
+        item.name, length(p.u0), n_eq, n_in, has_b ? "yes" : "no", item.fstar)
+end
+Base.Text(String(take!(io)))
+```
+
+Verify the solved hanging chain geometry against its initial guess:
+
+```julia
+xs_0 = vcat(0.0, cat_x0[1:2:end], 1.0)
+ys_0 = vcat(0.0, cat_x0[2:2:end], 0.0)
+cat_x_ref = Float64.(ref_cat.x)
+xs_s = vcat(0.0, cat_x_ref[1:2:end], 1.0)
+ys_s = vcat(0.0, cat_x_ref[2:2:end], 0.0)
+plot(xs_0, ys_0; label = "Initial guess", linestyle = :dash, marker = :circle,
+    xlabel = "x", ylabel = "y", title = "Catenary (n=20) Reference Solution",
+    aspect_ratio = :equal, legend = :bottomleft, size = (640, 380))
+plot!(xs_s, ys_s; label = "Reference optimum", linewidth = 2, marker = :diamond)
+```
+
+## Work-Precision Showcases
+
+Representative work-precision sweeps via
+`SciMLBenchmarkTools.autobenchmark(..., LocalOptimization(coverage = :comprehensive, include_derivative_free = true); best_ranking = :pareto)`
+on `HS71`, `HS100`, and `Catenary (n=20)`. We use `timeout = 25.0` seconds so
+first-compile latency in interior-point solvers does not prematurely fail the coarsest
+tolerance point.
+
+```julia
+function run_showcase(item; abstols = 1.0 ./ 10.0 .^ (3:8), maxiters = 1000, numruns = 3, timeout = 25.0)
+    profile = LocalOptimization(
+        coverage = :comprehensive,
+        include_derivative_free = true,
+        opt_value = item.fstar,
+        abstols = abstols,
+        reltols = abstols,
+        maxiters = maxiters,
+        numruns = numruns,
+        timeout = timeout,
+    )
+    return silent_autobenchmark(
+        item.prob, profile;
+        env = @__MODULE__,
+        best_ranking = :pareto,
+        problem_name = item.name,
+    )
+end
+```
+
+### HS71 (`n = 4`, 1 ineq + 1 eq + bounds)
+
+```julia
+report_hs71 = run_showcase(constrained_problems[1])
+for view in plot_views(report_hs71)
+    display(plot(view))
+end
+```
+
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report_hs71))
+```
+
+### HS100 (`n = 7`, 4 nonlinear ineqs)
+
+```julia
+report_hs100 = run_showcase(constrained_problems[3])
+for view in plot_views(report_hs100)
+    display(plot(view))
+end
+```
+
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report_hs100))
+```
+
+### Catenary (`n = 20`, 11 nonlinear eqs)
+
+```julia
+report_cat = run_showcase(constrained_problems[8])
+for view in plot_views(report_cat)
+    display(plot(view))
+end
+```
+
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report_cat))
+```
+
+## Multi-Problem Sweep and Dolan-Moré Performance Profile
+
+Across all 8 constrained problems, we use `SciMLBenchmarkTools.benchmark_plan` to
+discover all compatible loaded solvers automatically and run each solver after warm-up
+with a finite time budget (`maxtime = 15.0` seconds, `maxiters = 1500`, tolerance `1e-6`).
+A solve counts as **successful** when it returns a successful `retcode`
+(`SciMLBase.successful_retcode`; `MaxIters` and every other failure code count as
+non-converged) and a finite objective satisfying both:
+
+- Optimality: $|f(x) - f^*| \le \max(10^{-3}, 10^{-3} |f^*|)$
+- Feasibility: maximum bound and constraint violation $\le 10^{-5}$
+
+```julia
+const _SETUP_META_KEYS = (:alg, :tags, :spec_id, :name, :auto_tags,
+    :allow_maxiters_retcode, :fixed_budget, :prob_choice, :abstol, :reltol)
+
+function safe_solve(prob, setup; tol = 1.0e-6, maxiters = 1500, maxtime = 15.0)
+    alg = setup[:alg]
+    extra = Dict{Symbol, Any}(k => v for (k, v) in setup if !(k in _SETUP_META_KEYS))
+    kw = merge(extra, Dict{Symbol, Any}(:abstol => tol, :reltol => tol, :maxiters => maxiters, :maxtime => maxtime))
+    t0 = time_ns()
+    sol = quiet_call(() -> solve(prob, alg; kw...))
+    dt = (time_ns() - t0) * 1.0e-9
+    return sol, dt
+end
+
+function classify_solution(prob, sol, fstar; gap_tol = 1.0e-3, feas_tol = 1.0e-5)
+    obj = Float64(sol.objective)
+    finite = isfinite(obj) && all(isfinite, sol.u)
+    gap = finite ? abs(obj - fstar) : NaN
+    viol = finite ? max_violation(prob, sol.u) : NaN
+    solved = finite && successful_retcode(sol.retcode) &&
+        gap <= max(gap_tol, gap_tol * abs(fstar)) && viol <= feas_tol
+    return (; solved, finite, gap, viol)
+end
+
+function run_constrained_sweep(items; tol = 1.0e-6, maxiters = 1500, maxtime = 15.0, gap_tol = 1.0e-3, feas_tol = 1.0e-5)
+    profile = LocalOptimization(
+        coverage = :comprehensive,
+        include_derivative_free = true,
+        opt_value = 0.0,
+        maxiters = maxiters,
+        numruns = 1,
+        timeout = maxtime,
+    )
+    solver_order = Symbol[]
+    solver_names = Dict{Symbol, String}()
+    plans = Vector{Any}(undef, length(items))
+    for (pi, item) in enumerate(items)
+        plan = benchmark_plan(item.prob, profile; env = @__MODULE__, problem_name = item.name)
+        plans[pi] = plan
+        lane = plan.lanes[1]
+        for (sid, s) in zip(lane.spec_ids, lane.setups)
+            if !haskey(solver_names, sid)
+                push!(solver_order, sid)
+                solver_names[sid] = String(s[:name])
+            end
+        end
+    end
+
+    np = length(items)
+    ns = length(solver_order)
+    times = fill(NaN, np, ns)
+    gaps = fill(NaN, np, ns)
+    viols = fill(NaN, np, ns)
+    solved = falses(np, ns)
+    failed = falses(np, ns)
+    applicable = falses(np, ns)
+
+    for (pi, item) in enumerate(items)
+        lane = plans[pi].lanes[1]
+        sid_to_setup = Dict(sid => s for (sid, s) in zip(lane.spec_ids, lane.setups))
+        for (si, sid) in enumerate(solver_order)
+            haskey(sid_to_setup, sid) || continue
+            applicable[pi, si] = true
+            setup = sid_to_setup[sid]
+            try
+                # Warm-up solve
+                safe_solve(item.prob, setup; tol = tol, maxiters = maxiters, maxtime = maxtime)
+                sol, dt = safe_solve(item.prob, setup; tol = tol, maxiters = maxiters, maxtime = maxtime)
+                outcome = classify_solution(item.prob, sol, item.fstar; gap_tol, feas_tol)
+                if outcome.finite
+                    times[pi, si] = dt
+                    gaps[pi, si] = outcome.gap
+                    viols[pi, si] = outcome.viol
+                end
+                solved[pi, si] = outcome.solved
+                failed[pi, si] = !outcome.solved
+            catch
+                failed[pi, si] = true
+            end
+        end
+    end
+
+    return (;
+        solver_ids = solver_order,
+        solver_names = [solver_names[sid] for sid in solver_order],
+        times, gaps, viols, solved, failed, applicable,
+    )
+end
+
+function dolan_more_plot(res; title::String, max_ratio::Float64 = 1000.0)
+    np, ns = size(res.times)
+    ratios = fill(Inf, np, ns)
+    for pi in 1:np
+        best = Inf
+        for si in 1:ns
+            if res.solved[pi, si] && isfinite(res.times[pi, si]) && res.times[pi, si] > 0
+                best = min(best, res.times[pi, si])
+            end
+        end
+        if isfinite(best)
+            for si in 1:ns
+                if res.solved[pi, si] && isfinite(res.times[pi, si])
+                    ratios[pi, si] = res.times[pi, si] / best
+                end
+            end
+        end
+    end
+
+    order = sort(1:ns; by = si -> (-count(@view res.solved[:, si]), begin
+        rs = filter(isfinite, @view ratios[:, si])
+        isempty(rs) ? Inf : median(rs)
+    end))
+
+    p = plot(;
+        title = title,
+        xlabel = "Performance ratio tau (time / best solver time)",
+        ylabel = "Fraction of problems solved",
+        xscale = :log10,
+        xlims = (1.0, max_ratio),
+        ylims = (0.0, 1.05),
+        legend = :outertopright,
+        size = (920, 480),
+        left_margin = 5Plots.mm,
+        bottom_margin = 5Plots.mm,
+    )
+    for si in order
+        rs = sort(filter(r -> isfinite(r) && r <= max_ratio, @view ratios[:, si]))
+        xs = Float64[1.0]
+        ys = Float64[0.0]
+        for (k, r) in enumerate(rs)
+            push!(xs, r)
+            push!(ys, (k - 1) / np)
+            push!(xs, r)
+            push!(ys, k / np)
+        end
+        push!(xs, max_ratio)
+        push!(ys, length(rs) / np)
+        plot!(p, xs, ys; label = res.solver_names[si], linewidth = 2)
+    end
+    return p
+end
+
+function constrained_scoreboard_markdown(res; title::String)
+    np, ns = size(res.times)
+    rows = NamedTuple[]
+    for si in 1:ns
+        n_app = count(@view res.applicable[:, si])
+        n_sol = count(@view res.solved[:, si])
+        n_fail = count(@view res.failed[:, si])
+        t_vals = [res.times[pi, si] for pi in 1:np if res.solved[pi, si] && isfinite(res.times[pi, si])]
+        g_vals = [res.gaps[pi, si] for pi in 1:np if isfinite(res.gaps[pi, si])]
+        v_vals = [res.viols[pi, si] for pi in 1:np if isfinite(res.viols[pi, si])]
+        push!(rows, (;
+            name = res.solver_names[si],
+            solved = n_sol,
+            applicable = n_app,
+            rate = n_app > 0 ? 100.0 * n_sol / n_app : 0.0,
+            med_ms = isempty(t_vals) ? NaN : 1.0e3 * median(t_vals),
+            med_gap = isempty(g_vals) ? NaN : median(g_vals),
+            med_viol = isempty(v_vals) ? NaN : median(v_vals),
+            failed = n_fail,
+        ))
+    end
+    sort!(rows; by = r -> (-r.solved, isnan(r.med_ms) ? Inf : r.med_ms))
+    io = IOBuffer()
+    println(io, "### ", title)
+    println(io)
+    println(io, "| Solver | Solved | Success Rate | Median Time (ms) | Median Gap | Median Max Viol | Non-converged / Failed |")
+    println(io, "|:--|--:|--:|--:|--:|--:|--:|")
+    for r in rows
+        t_str = isnan(r.med_ms) ? "-" : @sprintf("%.3f", r.med_ms)
+        g_str = isnan(r.med_gap) ? "-" : @sprintf("%.2e", r.med_gap)
+        v_str = isnan(r.med_viol) ? "-" : @sprintf("%.2e", r.med_viol)
+        @printf(io, "| %s | %d/%d | %.1f%% | %s | %s | %s | %d |\n",
+            r.name, r.solved, r.applicable, r.rate, t_str, g_str, v_str, r.failed)
+    end
+    return String(take!(io))
+end
+
+# A feasible point with the optimal objective counts as solved only with a successful retcode.
+let x_opt = ones(3), optimal = (; objective = 0.0, u = x_opt)
+    classify_solution(prob_hs26, (; optimal..., retcode = ReturnCode.Success), 0.0).solved ||
+        error("a successful optimal solution must count as solved")
+    for code in (ReturnCode.MaxIters, ReturnCode.Failure, ReturnCode.Infeasible)
+        classify_solution(prob_hs26, (; optimal..., retcode = code), 0.0).solved &&
+            error("a $code solution must not count as solved")
+    end
+end
+
+res_cons = run_constrained_sweep(constrained_problems; tol = 1.0e-6, maxiters = 1500, maxtime = 15.0, gap_tol = 1.0e-3, feas_tol = 1.0e-5)
+dolan_more_plot(res_cons; title = "Dolan-Moré Performance Profile — Constrained (8 problems)", max_ratio = 1000.0)
+```
+
+```julia; wrap = false; results = "md2html"
+Base.Text(constrained_scoreboard_markdown(res_cons; title = "Constrained Cross-Problem Scoreboard"))
+```
+
+```julia
+Threads.nthreads()
+```
+
+## Appendix
+
+```julia, echo = false
+using SciMLBenchmarks
+SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder], WEAVE_ARGS[:file])
+```

@@ -1,0 +1,86 @@
+---
+title: Scaling of non-spatial jump aggregators
+author: Vincent Du
+---
+
+```julia
+using BenchmarkTools, JumpProcesses, Plots, Random, StableRNGs
+```
+
+This benchmark compares NRM, DirectCR, and RSSACR on a synthetic conversion network
+with 1,000 to 1,000,000 reaction channels. The experiment follows the approach of
+Sanft and Othmer[^1] by holding the number of rate dependencies per event fixed
+as the network grows.
+
+## Model setup
+
+Each species starts with ten molecules and can convert into each of its five
+successors on a ring. The ring is relabeled using a seeded permutation to vary
+which population indices each reaction accesses. A conversion changes the
+source and target populations, so it affects the five outgoing propensities for
+each of those species, ten in total. Each channel has a unit rate constant and a
+propensity proportional to its source population. JumpProcesses derives the
+dependency maps from the mass-action stoichiometry.
+
+```julia
+function conversion_jumps(nspecies, rng)
+    labels = randperm(rng, nspecies)
+    sources = repeat(labels; inner = 5)
+    targets = vec([labels[mod1(i + offset, nspecies)] for offset in 1:5, i in 1:nspecies])
+    reactants = [[source => 1] for source in sources]
+    changes = [[source => -1, target => 1] for (source, target) in zip(sources, targets)]
+    return MassActionJump(ones(length(sources)), reactants, changes)
+end
+
+function event_limit(nevents)
+    count = Ref(0)
+    condition(u, t, integrator) = (count[] += 1) == nevents
+    return DiscreteCallback(condition, terminate!; save_positions = (false, false))
+end
+```
+
+## Performance benchmark
+
+For each size, all three aggregators simulate the same network for one million
+events. The timing includes solver initialization and excludes building the jump
+problem. Each sample starts from the same initial populations with a fresh
+event counter and a fresh random number generator seeded identically across
+methods.
+
+```julia
+function benchmark_aggregators(channel_counts, algs, nevents)
+    alg_names = [string(nameof(typeof(alg))) for alg in algs]
+    times = Matrix{Float64}(undef, length(channel_counts), length(algs))
+    for (i, nchannels) in enumerate(channel_counts)
+        nspecies = nchannels ÷ 5
+        jumps = conversion_jumps(nspecies, StableRNG(53124))
+        dprob = DiscreteProblem(fill(10, nspecies), (0.0, Inf))
+        for (j, alg) in enumerate(algs)
+            println("Benchmarking ", alg_names[j], " with ", nchannels, " channels")
+            jprob = JumpProblem(dprob, alg, jumps; save_positions = (false, false))
+            trial = @benchmark solve(
+                $jprob, SSAStepper(); callback, rng, save_start = false
+            ) setup = (callback = event_limit($nevents); rng = StableRNG(53124)) evals = 1 samples = 3 seconds = 3600
+            times[i, j] = median(trial).time / 1.0e9
+        end
+    end
+    return plot(
+        channel_counts, times; marker = :hex, label = permutedims(alg_names),
+        xlabel = "Number of reaction channels", ylabel = "Median runtime (s)",
+        legend = :topleft
+    )
+end
+
+algs = (NRM(), DirectCR(), RSSACR())
+channel_counts = [1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000, 500000, 1000000]
+benchmark_aggregators(channel_counts, algs, 1_000_000)
+```
+
+### References
+
+[^1]: Sanft, K. R., and Othmer, H. G. *Constant-complexity stochastic simulation algorithm with optimal binning*. J. Chem. Phys. 143, 074108 (2015).
+
+```julia, echo = false
+using SciMLBenchmarks
+SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder], WEAVE_ARGS[:file])
+```

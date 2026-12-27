@@ -20,8 +20,7 @@ for $t \leq 0$, where $k_1 = 1.34$, $k_2 = 1.6 \times 10^9$, $k_3 = 8000$,
 $k_4 = 4 \times 10^7$, $f = 1$, $A = 0.06$, $B = 0.06$, and $\tau = 0.15$.
 
 This problem is extremely stiff due to the large rate constants ($k_2 = 1.6 \times 10^9$,
-$k_4 = 4 \times 10^7$). Explicit methods require hundreds of thousands of steps while
-implicit methods solve it in around 10 steps.
+$k_4 = 4 \times 10^7$).
 
 ## References
 
@@ -32,118 +31,77 @@ Guglielmi, N. and Hairer, E. (2001). Implementing Radau IIA methods for stiff de
 differential equations, Computing (67), pp. 1-12.
 
 ```julia
-using DelayDiffEq, DiffEqDevTools, DDEProblemLibrary, Plots
+using DelayDiffEq, DiffEqDevTools, DDEProblemLibrary, Plots, SciMLLogging
+using OrdinaryDiffEqHighOrderRK, OrdinaryDiffEqLowOrderRK, OrdinaryDiffEqRosenbrock,
+    OrdinaryDiffEqSDIRK, OrdinaryDiffEqTsit5, OrdinaryDiffEqVerner
 import DDEProblemLibrary: prob_dde_RADAR5_oregonator
 gr()
 ```
 
 ## Reference Solution
 
-We compute a reference solution using `Rodas5P` at very tight tolerances.
+We compute a reference solution using `Rodas5P` at very tight tolerances. The solution
+components range from about $10^{-11}$ to $10^{-5}$, so absolute tolerances are scaled with the
+solution as in the RADAR5 driver (`ATOL = RTOL * 1e-9`). After an initial decay of $u_2$, the
+solution settles into periodic relaxation spikes.
 
 ```julia
 sol = solve(prob_dde_RADAR5_oregonator, MethodOfSteps(Rodas5P());
-    reltol = 1e-14, abstol = 1e-14)
-test_sol = TestSolution(sol)
+    reltol = 1e-14, abstol = 1e-21)
 plot(sol; title = "RADAR5 Oregonator Solution")
 ```
 
-## Qualitative Comparisons
-
-First we compare the quality of the solutions for different algorithms at default tolerances.
-
-### Rosenbrock methods
+The benchmark suite is generated automatically via `DiffEqDevTools.autobenchmark`
+with `StiffDDE`, wrapping loaded `OrdinaryDiffEq` Rosenbrock, SDIRK/ESDIRK, and
+explicit Runge-Kutta solvers with `MethodOfSteps`.
 
 ```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
+abstols = 1.0 ./ 10.0 .^ (10:17)
+reltols = 1.0 ./ 10.0 .^ (1:8)
 
-setups = [Dict(:alg => MethodOfSteps(Rosenbrock23())),
-    Dict(:alg => MethodOfSteps(Rodas4())),
-    Dict(:alg => MethodOfSteps(Rodas5())),
-    Dict(:alg => MethodOfSteps(Rodas5P()))]
-names = ["Rosenbrock23", "Rodas4", "Rodas5", "Rodas5P"]
-wp = WorkPrecisionSet(prob_dde_RADAR5_oregonator, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final)
-plot(wp; title = "Oregonator: Rosenbrock Methods (final error)")
+profile = StiffDDE(
+    coverage = :comprehensive,
+    outputs = (:endpoint, :dense),
+    include_explicit = true,
+    abstols = abstols,
+    reltols = reltols,
+    numruns = 10,
+    maxiters = Int(1e6),
+    timeout = 60.0,
+)
+report = autobenchmark(
+    prob_dde_RADAR5_oregonator, profile;
+    reference = sol,
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "Oregonator",
+    verbose = SciMLLogging.None(),
+)
 ```
 
+## Endpoint Work-Precision
+
 ```julia
-wp = WorkPrecisionSet(prob_dde_RADAR5_oregonator, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2)
-plot(wp; title = "Oregonator: Rosenbrock Methods (L2 error)")
+for view in plot_views(report; lanes = (:endpoint,))
+    display(plot(view))
+end
 ```
 
+## Dense Interpolation Work-Precision
+
+Continuous $L^2$ error tests each solver interpolant over the integration
+interval.
+
 ```julia
-wp = WorkPrecisionSet(prob_dde_RADAR5_oregonator, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L∞)
-plot(wp; title = "Oregonator: Rosenbrock Methods (L∞ error)")
+for view in plot_views(report; lanes = (:dense_output,))
+    display(plot(view))
+end
 ```
 
-### SDIRK methods
+## Summary
 
-```julia
-setups = [Dict(:alg => MethodOfSteps(TRBDF2())),
-    Dict(:alg => MethodOfSteps(SDIRK2())),
-    Dict(:alg => MethodOfSteps(KenCarp4())),
-    Dict(:alg => MethodOfSteps(Kvaerno4())),
-    Dict(:alg => MethodOfSteps(Kvaerno5()))]
-names = ["TRBDF2", "SDIRK2", "KenCarp4", "Kvaerno4", "Kvaerno5"]
-wp = WorkPrecisionSet(prob_dde_RADAR5_oregonator, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final)
-plot(wp; title = "Oregonator: SDIRK Methods (final error)")
-```
-
-```julia
-wp = WorkPrecisionSet(prob_dde_RADAR5_oregonator, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2)
-plot(wp; title = "Oregonator: SDIRK Methods (L2 error)")
-```
-
-```julia
-wp = WorkPrecisionSet(prob_dde_RADAR5_oregonator, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L∞)
-plot(wp; title = "Oregonator: SDIRK Methods (L∞ error)")
-```
-
-### Stiff vs Non-Stiff Comparison
-
-```julia
-setups = [Dict(:alg => MethodOfSteps(Rosenbrock23())),
-    Dict(:alg => MethodOfSteps(Rodas5P())),
-    Dict(:alg => MethodOfSteps(TRBDF2())),
-    Dict(:alg => MethodOfSteps(KenCarp4())),
-    Dict(:alg => MethodOfSteps(Tsit5())),
-    Dict(:alg => MethodOfSteps(BS3())),
-    Dict(:alg => MethodOfSteps(DP5()))]
-names = ["Rosenbrock23", "Rodas5P", "TRBDF2", "KenCarp4", "Tsit5", "BS3", "DP5"]
-wp = WorkPrecisionSet(prob_dde_RADAR5_oregonator, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e6), error_estimate = :final)
-plot(wp; title = "Oregonator: Stiff vs Non-Stiff (final error)")
-```
-
-### Low Tolerances
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (8:11)
-reltols = 1.0 ./ 10.0 .^ (5:8)
-
-setups = [Dict(:alg => MethodOfSteps(Rosenbrock23())),
-    Dict(:alg => MethodOfSteps(Rodas4())),
-    Dict(:alg => MethodOfSteps(Rodas5())),
-    Dict(:alg => MethodOfSteps(Rodas5P())),
-    Dict(:alg => MethodOfSteps(TRBDF2())),
-    Dict(:alg => MethodOfSteps(KenCarp4()))]
-names = ["Rosenbrock23", "Rodas4", "Rodas5", "Rodas5P", "TRBDF2", "KenCarp4"]
-wp = WorkPrecisionSet(prob_dde_RADAR5_oregonator, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final)
-plot(wp; title = "Oregonator: Low Tolerances (final error)")
-```
-
-```julia
-wp = WorkPrecisionSet(prob_dde_RADAR5_oregonator, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2)
-plot(wp; title = "Oregonator: Low Tolerances (L2 error)")
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report; error_floor = 1e-13))
 ```
 
 ```julia, echo = false

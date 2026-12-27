@@ -11,11 +11,12 @@ with 5 constant delays ($\tau_1 = 0.6$, $\tau_2 = 0.6$, $\tau_3 = 2.0$, $\tau_4 
 $\tau_5 = 3.0$ days).
 
 The model describes the dynamics of the immune response to hepatitis B virus infection,
-including free virus ($u_1$), infected hepatocytes ($u_2$), antibody-bound virus ($u_3$),
-CTL effector cells ($u_4$), and various immune cell populations ($u_5$--$u_{10}$). The
+including free virus ($u_1$), infected hepatocytes ($u_2$), damaged hepatocytes ($u_3$),
+stimulated macrophages ($u_4$), helper T cells, cytotoxic T cells, B cells, and plasma
+cells ($u_5, \dots, u_9$), and antibodies ($u_{10}$). The
 delays represent the time lags in the immune response cascade.
 
-The problem is extremely stiff due to rate constants spanning over 50 orders of magnitude
+The problem is extremely stiff due to parameters spanning over 50 orders of magnitude
 (from $O(10^{-22})$ to $O(10^{33})$), making it an excellent test case for stiff DDE
 solvers.
 
@@ -24,7 +25,8 @@ solvers.
 Guglielmi, N. and Hairer, E. (2005). Users' Guide for the code RADAR5 - Version 2.1.
 
 ```julia
-using DelayDiffEq, DiffEqDevTools, Plots
+using DelayDiffEq, DiffEqDevTools, Plots, SciMLLogging
+using OrdinaryDiffEqRosenbrock, OrdinaryDiffEqSDIRK
 gr()
 ```
 
@@ -99,7 +101,7 @@ function h_hepatitis(p, t; idxs::Union{Nothing, Int} = nothing)
 end
 
 prob = DDEProblem(f_hepatitis!, h_hepatitis, (0.0, 130.0), α;
-    constant_lags = [0.6, 2.0, 3.0])
+    constant_lags = [0.6, 2.0, 3.0], dt = 1e-6)
 ```
 
 ## Reference Solution
@@ -107,7 +109,6 @@ prob = DDEProblem(f_hepatitis!, h_hepatitis, (0.0, 130.0), α;
 ```julia
 sol = solve(prob, MethodOfSteps(Rodas5P());
     reltol = 1e-12, abstol = 1e-20, dt = 1e-6)
-test_sol = TestSolution(sol)
 plot(sol; title = "Hepatitis B Solution")
 ```
 
@@ -117,89 +118,57 @@ We also plot the first three components (virus dynamics) separately:
 plot(sol; idxs = [1, 2, 3], title = "Hepatitis B: Virus Dynamics")
 ```
 
-## High Tolerances
-
-### Rosenbrock methods
+The benchmark suite is generated automatically via `DiffEqDevTools.autobenchmark`
+with `StiffDDE`, wrapping loaded `OrdinaryDiffEq` Rosenbrock and SDIRK/ESDIRK
+solvers with `MethodOfSteps`.
 
 ```julia
-abstols = 1.0 ./ 10.0 .^ (4:7)
-reltols = 1.0 ./ 10.0 .^ (1:4)
+abstols = 1.0 ./ 10.0 .^ (4:11)
+reltols = 1.0 ./ 10.0 .^ (1:8)
 
-setups = [Dict(:alg => MethodOfSteps(Rosenbrock23())),
-    Dict(:alg => MethodOfSteps(Rodas4())),
-    Dict(:alg => MethodOfSteps(Rodas5())),
-    Dict(:alg => MethodOfSteps(Rodas5P()))]
-names = ["Rosenbrock23", "Rodas4", "Rodas5", "Rodas5P"]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final,
-    dt = 1e-6)
-plot(wp; title = "Hepatitis B: Rosenbrock Methods (final error)")
+profile = StiffDDE(
+    coverage = :comprehensive,
+    outputs = (:endpoint, :dense),
+    include_explicit = false,
+    abstols = abstols,
+    reltols = reltols,
+    numruns = 10,
+    maxiters = Int(1e5),
+    timeout = 60.0,
+)
+report = autobenchmark(
+    prob, profile;
+    reference = sol,
+    env = @__MODULE__,
+    best_ranking = :pareto,
+    problem_name = "Hepatitis",
+    verbose = SciMLLogging.None(),
+)
 ```
 
+## Endpoint Work-Precision
+
 ```julia
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2,
-    dt = 1e-6)
-plot(wp; title = "Hepatitis B: Rosenbrock Methods (L2 error)")
+for view in plot_views(report; lanes = (:endpoint,))
+    display(plot(view))
+end
 ```
 
-### SDIRK methods
+## Dense Interpolation Work-Precision
+
+Continuous $L^2$ error tests each solver interpolant over the integration
+interval.
 
 ```julia
-setups = [Dict(:alg => MethodOfSteps(TRBDF2())),
-    Dict(:alg => MethodOfSteps(KenCarp4())),
-    Dict(:alg => MethodOfSteps(Kvaerno4()))]
-names = ["TRBDF2", "KenCarp4", "Kvaerno4"]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final,
-    dt = 1e-6)
-plot(wp; title = "Hepatitis B: SDIRK Methods (final error)")
+for view in plot_views(report; lanes = (:dense_output,))
+    display(plot(view))
+end
 ```
 
-```julia
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2,
-    dt = 1e-6)
-plot(wp; title = "Hepatitis B: SDIRK Methods (L2 error)")
-```
+## Summary
 
-### All stiff methods comparison
-
-```julia
-setups = [Dict(:alg => MethodOfSteps(Rosenbrock23())),
-    Dict(:alg => MethodOfSteps(Rodas5P())),
-    Dict(:alg => MethodOfSteps(TRBDF2())),
-    Dict(:alg => MethodOfSteps(KenCarp4()))]
-names = ["Rosenbrock23", "Rodas5P", "TRBDF2", "KenCarp4"]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final,
-    dt = 1e-6)
-plot(wp; title = "Hepatitis B: All Stiff Methods (final error)")
-```
-
-## Low Tolerances
-
-```julia
-abstols = 1.0 ./ 10.0 .^ (8:11)
-reltols = 1.0 ./ 10.0 .^ (5:8)
-
-setups = [Dict(:alg => MethodOfSteps(Rosenbrock23())),
-    Dict(:alg => MethodOfSteps(Rodas4())),
-    Dict(:alg => MethodOfSteps(Rodas5P())),
-    Dict(:alg => MethodOfSteps(TRBDF2())),
-    Dict(:alg => MethodOfSteps(KenCarp4()))]
-names = ["Rosenbrock23", "Rodas4", "Rodas5P", "TRBDF2", "KenCarp4"]
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :final,
-    dt = 1e-6)
-plot(wp; title = "Hepatitis B: Low Tolerances (final error)")
-```
-
-```julia
-wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    names = names, appxsol = test_sol, maxiters = Int(1e5), error_estimate = :L2,
-    dt = 1e-6)
-plot(wp; title = "Hepatitis B: Low Tolerances (L2 error)")
+```julia; wrap = false; results = "md2html"
+Base.Text(report_summary_markdown(report; error_floor = 1e-11))
 ```
 
 ```julia, echo = false
