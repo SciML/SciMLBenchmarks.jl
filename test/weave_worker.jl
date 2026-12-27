@@ -58,9 +58,9 @@ using Test: @test, @testset
                 println(io, WeaveProjectFixture.VERSION_LABEL)
                 println(io, repr(LOAD_PATH))
                 println(io, Threads.nthreads())
-                println(io, VERSION >= v"1.9" ? Threads.nthreads(:interactive) : 0)
-                println(io, VERSION >= v"1.10" ? Threads.ngcthreads() : 0)
-                println(io, VERSION >= v"1.10" ? Base.JLOptions().nsweepthreads : 0)
+                println(io, Threads.nthreads(:interactive))
+                println(io, Threads.ngcthreads())
+                println(io, Base.JLOptions().nsweepthreads)
             end
             println("Benchmark resolved ", WeaveProjectFixture.VERSION_LABEL)
             ```
@@ -96,9 +96,9 @@ using Test: @test, @testset
                 @test version == "2.0.0"
                 @test load_path == repr(["@"; LOAD_PATH])
                 @test threads == string(Threads.nthreads())
-                @test interactive == string(VERSION >= v"1.9" ? Threads.nthreads(:interactive) : 0)
-                sweep = VERSION >= v"1.10" ? Base.JLOptions().nsweepthreads : 0
-                mark = VERSION >= v"1.10" ? Threads.ngcthreads() - sweep : 0
+                @test interactive == string(Threads.nthreads(:interactive))
+                sweep = Base.JLOptions().nsweepthreads
+                mark = Threads.ngcthreads() - sweep
                 @test parse(Int, gc_threads) - parse(Int, sweep_threads) == mark
                 @test parse(Int, sweep_threads) == sweep
                 @test occursin("Loaded from the caller's package directory.", read(output, String))
@@ -132,46 +132,44 @@ using Test: @test, @testset
     end
 end
 
-if VERSION >= v"1.10"
-    @testset "Weave thread settings" begin
-        mktempdir() do directory
-            write(joinpath(directory, "Project.toml"), "[deps]\n")
-            page = joinpath(directory, "threads.jmd")
-            write(
-                page, """
-                # Weave thread settings
+@testset "Weave thread settings" begin
+    mktempdir() do directory
+        write(joinpath(directory, "Project.toml"), "[deps]\n")
+        page = joinpath(directory, "threads.jmd")
+        write(
+            page, """
+            # Weave thread settings
 
-                ```julia, echo = false
-                sweep = Int(Base.JLOptions().nsweepthreads)
-                mark = Threads.ngcthreads() - sweep
-                print("Weave thread settings: ", (Threads.nthreads(), Threads.nthreads(:interactive), mark, sweep))
-                ```
-                """
-            )
-            root = dirname(@__DIR__)
-            entrypoint = joinpath(root, "benchmark.jl")
-            output = joinpath(root, "markdown", basename(directory), "threads.md")
-            script = joinpath(root, "script", basename(directory))
-            try
-                for (gc_threads, sweep) in (("1", 0), ("1,1", 1))
-                    julia = `$(Base.julia_cmd()) --startup-file=no --threads=3,1 --gcthreads=$gc_threads --project=$(Base.active_project())`
-                    for (entry, command) in (
-                            ("single-file CLI", `$julia $entrypoint $page`),
-                            ("folder CLI", `$julia $entrypoint $directory`),
-                            ("weave_file", `$julia -e 'using SciMLBenchmarks; SciMLBenchmarks.weave_file(ARGS[1], "threads.jmd", (:github,))' $directory`),
-                            ("weave_folder", `$julia -e 'using SciMLBenchmarks; SciMLBenchmarks.weave_folder(ARGS[1], (:github,))' $directory`),
-                        )
-                        @testset "$entry with --gcthreads=$gc_threads" begin
-                            run(command)
-                            @test occursin("Weave thread settings: (3, 1, 1, $sweep)", read(output, String))
-                            rm(output)
-                        end
+            ```julia, echo = false
+            sweep = Int(Base.JLOptions().nsweepthreads)
+            mark = Threads.ngcthreads() - sweep
+            print("Weave thread settings: ", (Threads.nthreads(), Threads.nthreads(:interactive), mark, sweep))
+            ```
+            """
+        )
+        root = dirname(@__DIR__)
+        entrypoint = joinpath(root, "benchmark.jl")
+        output = joinpath(root, "markdown", basename(directory), "threads.md")
+        script = joinpath(root, "script", basename(directory))
+        try
+            for (gc_threads, sweep) in (("1", 0), ("1,1", 1))
+                julia = `$(Base.julia_cmd()) --startup-file=no --threads=3,1 --gcthreads=$gc_threads --project=$(Base.active_project())`
+                for (entry, command) in (
+                        ("single-file CLI", `$julia $entrypoint $page`),
+                        ("folder CLI", `$julia $entrypoint $directory`),
+                        ("weave_file", `$julia -e 'using SciMLBenchmarks; SciMLBenchmarks.weave_file(ARGS[1], "threads.jmd", (:github,))' $directory`),
+                        ("weave_folder", `$julia -e 'using SciMLBenchmarks; SciMLBenchmarks.weave_folder(ARGS[1], (:github,))' $directory`),
+                    )
+                    @testset "$entry with --gcthreads=$gc_threads" begin
+                        run(command)
+                        @test occursin("Weave thread settings: (3, 1, 1, $sweep)", read(output, String))
+                        rm(output)
                     end
                 end
-            finally
-                rm(dirname(output); recursive = true, force = true)
-                rm(script; recursive = true, force = true)
             end
+        finally
+            rm(dirname(output); recursive = true, force = true)
+            rm(script; recursive = true, force = true)
         end
     end
 end
