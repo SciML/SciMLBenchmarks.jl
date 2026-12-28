@@ -481,6 +481,225 @@ end
 Base.Text(report_summary_markdown(low_tol_report; error_floor = 1e-12))
 ```
 
+## Exponential integrators and grid size
+
+How does the cost of a Newton solve compare with applying an exponential as the
+grid grows? We keep the periodic stencil and initial conditions above and measure
+the smooth interval `[0, 1]`, before the forcing switches on at `t = 1.1`. Each
+species has `N²` unknowns. We compare all methods at the same 21 output times.
+
+### Applying the diffusion operator
+
+In the split equation `u′ = Lu + g(u, t)`, the two species share a periodic
+five-point Laplacian. ETDRK3 and ETDRK4 can approximate its matrix functions
+in a Krylov subspace or apply them in Fourier space. The 2-D Fourier transform
+diagonalizes the stencil, so the latter path evaluates the φ functions on
+the eigenvalues once per step size.
+
+```julia
+using OrdinaryDiffEqExponentialRK, ExponentialUtilities, SciMLOperators, FFTL, Printf
+
+struct FourierDiagOp{P} <: AbstractMatrix{Float64}
+    coef::Matrix{Float64}
+    plan::P
+    bufx::Matrix{ComplexF64}
+    bufc::Matrix{ComplexF64}
+end
+FourierDiagOp(coef, plan) =
+    FourierDiagOp(coef, plan,
+                  zeros(ComplexF64, size(coef)), zeros(ComplexF64, size(coef)))
+
+Base.size(op::FourierDiagOp) = (2 * length(op.coef), 2 * length(op.coef))
+Base.getindex(::FourierDiagOp, ::Int, ::Int) =
+    error("FourierDiagOp is matrix-free; the ExpRK path never indexes it")
+_like(op::FourierDiagOp, c) = FourierDiagOp(c, op.plan)
+
+Base.:*(a::Number, op::FourierDiagOp)       = _like(op, a .* op.coef)
+Base.:+(x::FourierDiagOp, y::FourierDiagOp) = _like(x, x.coef .+ y.coef)
+Base.:-(x::FourierDiagOp, y::FourierDiagOp) = _like(x, x.coef .- y.coef)
+Base.:-(x::FourierDiagOp)                   = _like(x, -x.coef)
+Base.:*(x::FourierDiagOp, y::FourierDiagOp) = _like(x, x.coef .* y.coef)
+Base.:^(x::FourierDiagOp, k::Integer)       = _like(x, x.coef .^ k)
+
+function LinearAlgebra.mul!(y::AbstractVector, op::FourierDiagOp, x::AbstractVector)
+    n = size(op.coef, 1)
+    X = reshape(x, n, n, 2); Y = reshape(y, n, n, 2)
+    @inbounds for c in 1:2
+        @views op.bufx .= X[:, :, c]
+        mul!(op.bufc, op.plan, op.bufx)
+        op.bufc .*= op.coef
+        ldiv!(op.bufx, op.plan, op.bufc)
+        @views Y[:, :, c] .= real.(op.bufx)
+    end
+    return y
+end
+Base.:*(op::FourierDiagOp, x::AbstractVector) = mul!(similar(x), op, x)
+
+function ExponentialUtilities.phi(op::FourierDiagOp, k::Integer)
+    values = ExponentialUtilities.phi(Diagonal(vec(op.coef)), k)
+    return [_like(op, reshape(diag(D), size(op.coef))) for D in values]
+end
+
+function bruss_operators(n, scale)
+    D = spdiagm(-1 => ones(n - 1), 0 => fill(-2.0, n), 1 => ones(n - 1))
+    D[1, n] = D[n, 1] = 1.0
+    Id = sparse(I, n, n)
+    L = scale * (kron(Id, D) + kron(D, Id))
+    λ = [2 * (cospi(2 * i / n) - 1) for i in 0:(n - 1)]
+    symbol = scale .* (λ .+ transpose(λ))
+    return blockdiag(L, L), FourierDiagOp(symbol, plan_fft(zeros(ComplexF64, n, n)))
+end
+
+function bruss_reaction!(du, u, p, t, n, xyd)
+    A, B = p
+    u3 = reshape(u, n, n, 2); du3 = reshape(du, n, n, 2)
+    @inbounds for j in 1:n, i in 1:n
+        x = xyd[i]; y = xyd[j]
+        du3[i, j, 1] = B + u3[i, j, 1]^2*u3[i, j, 2] - (A + 1)*u3[i, j, 1] +
+                       brusselator_f(x, y, t)
+        du3[i, j, 2] = A*u3[i, j, 1] - u3[i, j, 1]^2*u3[i, j, 2]
+    end
+end
+
+function bruss_problems(n, base_params = p)
+    grid = range(0, 1; length = n)
+    params = (base_params[1], base_params[2], base_params[3], step(grid))
+    initial = vec(init_brusselator_2d(grid))
+    tspan = (0.0, 1.0)
+    L, Lfft = bruss_operators(n, params[3] / params[4]^2)
+    reaction!(du, u, p, t) = bruss_reaction!(du, u, p, t, n, grid)
+    function full!(du, u, p, t)
+        reaction!(du, u, p, t)
+        mul!(du, L, u, 1, 1)
+        return nothing
+    end
+    # The reaction couples the species at each point on the grid.
+    J = L + spdiagm(n^2 => ones(n^2), -n^2 => ones(n^2))
+    sparse_prob = ODEProblem(ODEFunction(full!; jac_prototype = J), initial, tspan, params)
+    dense_prob = ODEProblem(full!, initial, tspan, params)
+    split_problem(A) = SplitODEProblem(MatrixOperator(A), reaction!, copy(initial), tspan, params)
+    return [sparse_prob, dense_prob, split_problem(L), split_problem(Lfft)]
+end
+
+let u = rand(N, N, 2), du_ref = similar(u), du_spl = zeros(2N^2), tmp = similar(du_spl)
+    prob_split = bruss_problems(N)[3]
+    brusselator_2d_loop(du_ref, u, p, 2.0)
+    prob_split.f.f1(du_spl, vec(u), prob_split.p, 2.0)
+    prob_split.f.f2(tmp, vec(u), prob_split.p, 2.0)
+    err = maximum(abs, du_spl .+ tmp .- vec(du_ref))
+    @assert err < 1e-12 "split RHS disagrees with brusselator_2d_loop by $err"
+    @printf("Split vs monolithic RHS, maximum absolute difference %.3e\n", err)
+end
+
+const N_LARGE = 32
+let v = randn(2 * N_LARGE^2)
+    Lsp, Lfft = bruss_operators(N_LARGE, p[3] * (N_LARGE - 1)^2)
+    rel  = norm(Lfft*v - Lsp*v)/norm(Lsp*v)
+    @assert rel < 1e-12 "FFT symbol disagrees with the sparse Laplacian: $rel"
+    @printf("FFT operator check: relative difference %.3e\n", rel)
+    @assert parentmodule(typeof(Lfft.plan)) === FFTL "default FFT backend is not FFTL"
+    phis_fft = ExponentialUtilities.phi(0.01 * Lfft, 3)
+    phis_dense = ExponentialUtilities.phi(0.01 * Matrix(Lsp), 3)
+    phi_rel = maximum(
+        norm(phis_fft[k + 1] * v - phis_dense[k + 1] * v) /
+        max(norm(phis_dense[k + 1] * v), eps()) for k in 0:3)
+    @assert phi_rel < 1e-10 "FFT phi disagrees with dense reference: $phi_rel"
+    @printf("FFT phi check: relative difference %.3e\n", phi_rel)
+end
+```
+
+### Work-precision at N = 32
+
+The two Newton methods use the same right-hand side with and without a Jacobian
+sparsity pattern. The exponential methods take fixed steps. The largest Krylov
+step scales with the square of the grid spacing to account for the growing
+spectral radius. All four formulations share one reference solution per grid.
+
+```julia
+function check_sampling(problems, sample_times, reference)
+    sparse_prob, dense_prob, krylov_prob, fft_prob = problems
+    sols = (
+        solve(sparse_prob, FBDF(); abstol = 1e-4, reltol = 1e-4,
+              saveat = sample_times, save_everystep = false, maxiters = Int(1e6)),
+        solve(dense_prob, FBDF(); abstol = 1e-4, reltol = 1e-4,
+              saveat = sample_times, save_everystep = false, maxiters = Int(1e6)),
+        solve(krylov_prob, ETDRK4(krylov = true, m = 15); dt = 0.005, adaptive = false,
+              saveat = sample_times, save_everystep = false),
+        solve(fft_prob, ETDRK4(krylov = false); dt = 0.005, adaptive = false,
+              saveat = sample_times, save_everystep = false),
+    )
+    @assert all(SciMLBase.successful_retcode, sols)
+    @assert all(sol.t == sols[1].t for sol in sols) "N=32 comparison paths saved different timestamps"
+    @assert sols[1].t == sample_times "N=32 comparison timestamps do not match sample_times"
+    cand = sols[3]
+    l2_clean = appxtrue(cand, reference).errors[:l2]
+    cand_pert = deepcopy(cand)
+    mid_idx = findfirst(t -> t ≈ 0.5, cand.t)
+    cand_pert.u[mid_idx] .= cand_pert.u[mid_idx] .+ 0.1
+    l2_pert = appxtrue(cand_pert, reference).errors[:l2]
+    @assert l2_pert > l2_clean "interior-only perturbation did not change :l2"
+end
+
+function bruss_work_precision(n)
+    problems = bruss_problems(n)
+    sol_ref = solve(problems[1], FBDF(); abstol = 1e-13, reltol = 1e-13, maxiters = Int(5e6))
+    @assert SciMLBase.successful_retcode(sol_ref) "reference failed at N=$n: $(sol_ref.retcode)"
+    reference = TestSolution(sol_ref)
+    sample_times = range(problems[1].tspan...; length = 21)
+    n == N_LARGE && check_sampling(problems, sample_times, reference)
+
+    tols = 0.1 .^ (2:10)
+    krylov_steps = 1 / (n - 1)^2 .* 0.5 .^ (0:5)
+    fft_steps = 0.02 .* 0.5 .^ (0:7)
+    function fixed(alg, name, choice, steps)
+        grid = tols[1:length(steps)]
+        return Dict(:alg => alg, :name => name, :prob_choice => choice, :dts => steps,
+            :adaptive => false, :abstols => grid, :reltols => grid)
+    end
+    setups = [
+        Dict(:alg => FBDF(), :name => "FBDF (sparse)", :prob_choice => 1),
+        Dict(:alg => QNDF(), :name => "QNDF (sparse)", :prob_choice => 1),
+        fixed(ETDRK3(krylov = true, m = 15), "ETDRK3 (Krylov)", 3, krylov_steps),
+        fixed(ETDRK3(), "ETDRK3 (FFT)", 4, fft_steps),
+    ]
+    if n == N_LARGE
+        push!(setups,
+            Dict(:alg => FBDF(), :name => "FBDF (dense)", :prob_choice => 2),
+            Dict(:alg => QNDF(), :name => "QNDF (dense)", :prob_choice => 2),
+            fixed(ETDRK4(krylov = true, m = 15), "ETDRK4 (Krylov)", 3, krylov_steps),
+            fixed(ETDRK4(), "ETDRK4 (FFT)", 4, fft_steps))
+    end
+    return WorkPrecisionSet(problems, tols, tols, setups;
+        appxsol = fill(reference, length(problems)), error_estimate = :l2,
+        saveat = sample_times, save_everystep = false, numruns = 3, maxiters = Int(1e6))
+end
+
+grid_sizes = [8, 16, N_LARGE]
+grid_results = bruss_work_precision.(grid_sizes)
+plot(last(grid_results), markershape = :auto, title = "Brusselator, N = $N_LARGE")
+```
+
+### Time to fixed accuracy against grid size
+
+We use the same trajectory errors and timings for both figures. For each of
+the four methods measured on every grid, `rank_methods` interpolates the time
+at an RMS error of `1e-6` on log-log axes. A missing point means the measured
+errors did not bracket the target.
+
+```julia
+target = 1e-6
+rankings = [rank_methods(wp; ranking = :time_at_error, target_error = target)
+    for wp in grid_results]
+p_scale = plot(xscale = :log10, yscale = :log10, xlabel = "ODEs (2N²)",
+    ylabel = "Time to trajectory RMS error $target (s)", legend = :topleft)
+for method in first(rankings)
+    times = [only(r.time_at_target for r in rows if r.name == method.name) for rows in rankings]
+    plot!(p_scale, 2 .* grid_sizes .^ 2, replace(times, Inf => NaN);
+        label = method.name, markershape = :auto)
+end
+p_scale
+```
+
 ```julia, echo = false
 using SciMLBenchmarks
 SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder], WEAVE_ARGS[:file])
