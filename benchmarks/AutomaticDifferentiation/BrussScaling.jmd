@@ -751,12 +751,16 @@ yaxis!(plt_acc, "Relative L2 error of dG/dp", :log10);
 plot!(plt_acc, legend = :outertopleft, size = (1200, 600))
 ```
 
-## Peak Memory Benchmarks
+## Change in Resident Memory
 
-Measures the memory consumed by each sensitivity computation. Each configuration runs
-in a separate subprocess. We measure current RSS (from `/proc/self/statm`) before and
-after the computation to isolate the memory used by the sensitivity solve from the
-large fixed cost of package loading.
+Each configuration runs in a separate subprocess. After loading packages and building
+the problem, the subprocess runs garbage collection twice and samples its resident set
+size (RSS) from `/proc/self/statm`. It then sets up the sensitivity method, runs one
+warm-up call and one timed call, and samples RSS again after two more garbage collections.
+
+The plot shows the signed change in process RSS (final minus baseline) in MiB. This
+change can include memory retained by JIT compilation and the allocator. Peak RSS and
+solver allocation counts require separate measurements.
 
 ```julia
 const CHILD_PREAMBLE = raw"""
@@ -1016,7 +1020,7 @@ end
 ```julia
 mem_params = n_to_param.(mem_sizes)
 
-plt_mem1 = plot(title = "Brusselator Sensitivity Memory Scaling");
+plt_mem1 = plot(title = "Change in Process RSS for Brusselator Sensitivities");
 plot!(plt_mem1, mem_params, [r.delta_mib for r in forwarddiff_mem],
     lab = "Forward-Mode DSAAD", lw = lw, marksize = ms,
     linestyle = :auto, marker = :auto);
@@ -1029,7 +1033,7 @@ for entry in adjoint_ad_mem
         linestyle = :auto, marker = :auto)
 end
 xaxis!(plt_mem1, "Number of Parameters", :log10);
-yaxis!(plt_mem1, "Memory (MiB)");
+yaxis!(plt_mem1, "Post-GC RSS Change (MiB)");
 plot!(plt_mem1, legend = :outertopleft, size = (1200, 600))
 ```
 
