@@ -457,8 +457,13 @@ low_tol_profile = StiffODE(
     maxiters = Int(1e5),
     numruns = 10,
     timeout = 60.0,
-    exclude = [:radau, :rodas, :lsoda],
-    extra_setups = stabilized_extras,
+    exclude = [:radau, :rodas, :lsoda, :rock2],
+    # ROCK2 needs about 250,000 steps at the tightest tolerance.
+    extra_setups = [
+        stabilized_extras...,
+        Dict(:alg => ROCK2(), :name => "ROCK2", :spec_id => :rock2,
+            :tags => [:stabilized_rk, :ordinarydiffeq, :stiff], :maxiters => 1_000_000),
+    ],
 )
 low_tol_report = autobenchmark(
     prob_mtk,
