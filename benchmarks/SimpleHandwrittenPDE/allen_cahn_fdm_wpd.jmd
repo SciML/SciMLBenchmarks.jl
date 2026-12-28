@@ -61,36 +61,29 @@ function allen_cahn(N, L)
     u0 = @. cos(2π * x) # Initial condition
     p = 3.0 # Nonlinear coefficient
 
-    prob = SplitODEProblem(MatrixOperator(eps * sparse(D2)), forcing_term, u0, (0.0, 1.0), p)
-
-    x, prob
+    diffusion = eps * sparse(D2)
+    tspan = (0.0, 1.0)
+    prob = SplitODEProblem(MatrixOperator(diffusion), forcing_term, u0, tspan, p)
+    function joined_rhs!(du, u, p, t)
+        forcing_term(du, u, p, t)
+        mul!(du, diffusion, u, 1, 1)
+        return nothing
+    end
+    return x, prob, ODEProblem(joined_rhs!, copy(u0), tspan, p)
 end;
 ```
 
 ### Reference Solution
 
+All methods use the same spatial grid. The trajectory error compares the numerical
+solution with a tight FBDF reference at 21 equally spaced times, including both endpoints.
+
 ```julia
-N = 256 # Number of grid points - increased from 128 to narrow FBDF vs Exprb gap (higher N, lower spatial floor)
+N = 256 # Number of grid points
 L = 2.0  # Domain length
-xs, prob = allen_cahn(N, L)
-# FBDF cannot take a SplitODEProblem: `build_nlsolver` nulls the Jacobian wrapper when
-# `islinear(f)`, which is true for a SplitFunction whose f1 is a MatrixOperator, but `calc_J!`
-# only re-checks `has_jac(f)` and then dereferences the `nothing`. RadauIIA5 and KenCarp4 solve
-# the same split problem fine, so this is a BDF-path issue rather than a property of split
-# problems. Hence the combined ODEProblem for the Newton reference.
-function full_branched_f!(du,u,p,t)
-    prob.f.f1(du, u, p, t)
-    tmp = similar(du)
-    prob.f.f2(tmp, u, p, t)
-    @. du += tmp
-    # Deliberately no boundary zeroing here. `forcing_term` already applies the BC to its
-    # own term; zeroing the combined right-hand side as well would make this a different
-    # problem from `prob` -- boundary frozen here, free there. Since `test_sol` is built
-    # from this function while every WorkPrecisionSet runs on `prob`, that mismatch showed
-    # up as a dt-independent l2 error of 3.36e-3 on every curve in the file.
-end
-prob_full = ODEProblem(full_branched_f!, prob.u0, prob.tspan, prob.p)
-@time sol = solve(prob_full, FBDF(autodiff=AutoFiniteDiff()), abstol=1e-12, reltol=1e-12, maxiters=Int(1e6))
+xs, prob, prob_joined = allen_cahn(N, L)
+@time sol = solve(prob_joined, FBDF(autodiff = AutoFiniteDiff());
+    abstol = 1e-12, reltol = 1e-12, maxiters = Int(1e6))
 @assert SciMLBase.successful_retcode(sol) "FBDF reference failed: $(sol.retcode)"
 
 test_sol = TestSolution(sol) # Reference solution for error estimation
@@ -98,7 +91,6 @@ saveat_wp = collect(range(prob.tspan[1], prob.tspan[2]; length = 21))
 
 tslices = LinRange(prob.tspan..., 50)
 ys = mapreduce(sol, hcat, tslices)
-plt = heatmap(xs, tslices, ys', xlabel="x", ylabel="t")
 
 sol_tsit5 = solve(prob, Tsit5(); abstol = 1e-12, reltol = 1e-12)
 mid_err = maximum(abs, sol(0.5) .- sol_tsit5(0.5))
@@ -113,6 +105,7 @@ cand_pert.u[mid_idx] .= cand_pert.u[mid_idx] .+ 0.1
 l2_pert = appxtrue(cand_pert, test_sol).errors[:l2]
 @assert l2_pert > 0 "interior-only perturbation produced zero :l2"
 @assert l2_pert > l2_clean "interior-only perturbation did not change :l2"
+heatmap(xs, tslices, ys', xlabel="x", ylabel="t")
 ```
 
 ## Work-Precision Diagrams
@@ -175,41 +168,15 @@ plot(wp, label=labels, markershape=:auto, title="ExpRK Methods, High Tolerance")
 
 #### Multirate Methods
 
-The methods from OrdinaryDiffEqMultirate.jl consume the same
-`SplitODEProblem`, advancing the first component (the diffusion term) with `m`
-explicit substeps per macro step while the reaction term is evaluated at the
-macro rate. They are built for a stiff fast first component and an expensive
-slow second component, and this problem has neither: with `eps = 1e-3` the
-diffusion operator has spectral radius about 4, the same order as the reaction
-Jacobian, and both terms cost `O(N)` per evaluation. There is no rate to
-separate, so this is a null case for the family, included to document that
-boundary. `m = 2` is the smallest useful setting and anything larger repeats
-work; the macro steps below go up to `1e-1`, far inside every stability bound
-at this spectral radius. Fixed macro steps are used as elsewhere in this file,
-with `CNAB2` and `ETDRK2` from the other sections as local references.
-
-For cross family context the same six reference methods appear in every
-multirate figure of this folder: adaptive `Tsit5`, `Rodas5P`, `FBDF`, and
-`NordsieckBDF` on the joined right hand side (`FBDF` cannot consume the split
-form), `KenCarp4`
-on the split problem, and fixed step `ETDRK4` at the step sizes this file uses
-for it elsewhere.
+The multirate methods advance diffusion twice per macro step and evaluate the reaction
+at the macro rate. Both terms cost `O(N)` per evaluation. We compare this split with
+single-rate methods on the same grid, using the combined right-hand side for the
+adaptive methods that require it.
 
 ```julia
 abstols = 0.1 .^ (5:8) # all fixed dt methods so these don't matter much
 reltols = 0.1 .^ (1:4)
 multipliers = 0.5 .^ (0:3)
-# The joined problem calls f1 and f2 through its own buffer: a direct call of the
-# SplitFunction uses an internal scratch cache that aliases prob.u0, so it would
-# silently overwrite the initial condition of every later solve in the sweep.
-joined_rhs! = let stiff_cache = zero(prob.u0)
-    (du, u, p, t) -> begin
-        prob.f.f1(stiff_cache, u, p, t)
-        prob.f.f2(du, u, p, t)
-        du .+= stiff_cache
-    end
-end
-prob_joined = ODEProblem(joined_rhs!, copy(prob.u0), prob.tspan, prob.p)
 setups = [
     Dict(:alg => MREEF(m = 2, order = 4), :adaptive => false, :dts => 1e-1 * multipliers),
     Dict(:alg => MRAB(k = 2, m = 2), :adaptive => false, :dts => 1e-1 * multipliers),
@@ -248,28 +215,7 @@ labels = hcat(
 plot(wp, label=labels, markershape=:auto, title="Multirate Methods, High Tolerance")
 ```
 
-The measured curves confirm the null case cleanly. In the latest run `Tsit5`
-is the fastest method at every error it reaches, from about `1e-4` in roughly
-50 microseconds down to about `5e-7` in roughly 0.1 milliseconds, two to three
-times cheaper than the
-best multirate member at overlapping errors, and within this sweep its
-stability limit never bites because the reaction stiffness is of the same
-mild order as everything else. `FBDF` and `Rodas5P` run clean curves in the
-low millisecond range and `KenCarp4` tracks the trajectory at all four pairs
-(from about `6e-4` down to `2e-5`). `MREEF` reaches about `1e-9` in about a
-millisecond, below the floor of the adaptive references' sweeps, with fixed
-step `ETDRK4` owning the accuracy end at about `2e-13`, though at over a second
-per solve. `MRAB` remains the weak member at first
-order. With no scale separation to exploit the micro substepping is overhead;
-on this problem the family is neither the fastest loose answer, which is
-`Tsit5`, nor the most accurate one, which is `ETDRK4`.
-
 #### Comparisons Between Families
-
-The Newton-solve baseline needs its own `WorkPrecisionSet` call on the combined `ODEProblem`:
-FBDF cannot take a `SplitODEProblem`, and `WorkPrecisionSet` takes one problem per call.
-It also gets its own tolerance range, wider than the one above, so that its achieved errors
-span the same interval as the fixed-dt curves rather than sitting off one end of them.
 
 ```julia
 abstols = 0.1 .^ (5:8) # all fixed dt methods so these don't matter much
@@ -291,14 +237,7 @@ labels = hcat(
     print_names=true, names=labels, numruns=5, error_estimate=:l2,
     save_everystep=false, saveat=saveat_wp, appxsol=test_sol, maxiters=Int(1e5));
 
-abstols_newton = 0.1 .^ (2:6); reltols_newton = abstols_newton
-@time wp_newton = WorkPrecisionSet(prob_full, abstols_newton, reltols_newton,
-    [Dict(:alg => FBDF())];
-    print_names=true, names=hcat("FBDF (Newton)"), numruns=5, error_estimate=:l2,
-    save_everystep=false, saveat=saveat_wp, appxsol=test_sol, maxiters=Int(1e6));
-
-p_high = plot(wp, label=labels, markershape=:auto, title="Between Families, High Tolerances")
-plot!(p_high, wp_newton, label=hcat("FBDF (Newton)"), markershape=:auto)
+plot(wp, label=labels, markershape=:auto, title="Between Families, High Tolerances")
 ```
 
 
@@ -448,66 +387,42 @@ labels = hcat(
 plot(wp, label=labels, markershape=:auto, title="IMEX Methods, Krylov Linsolve, Low Tolerances")
 ```
 
-#### Exponential Integrators
+#### Exponential Integrators and Implicit Solvers
 
-The Krylov variants below vary both the subspace dimension `m` and the incomplete-orthogonalisation
-length `iop`. `iop` is worth sweeping *here* specifically: `arnoldi!` dispatches to `lanczos!`
-before `iop` is ever read when the operator is symmetric, but the SBP second-derivative operator
-used in this problem is not symmetric, so the truncated orthogonalisation actually takes effect.
-
-```julia
-abstols = 0.1 .^ (7:11) # all fixed dt methods so these don't matter much
-reltols = 0.1 .^ (4:8)
-multipliers = 0.5 .^ (0:4)
-setups = [
-    Dict(:alg => ETDRK3(), :dts => 1e-2 * multipliers),
-    Dict(:alg => ETDRK4(), :dts => 1e-2 * multipliers),
-    Dict(:alg => HochOst4(), :dts => 1e-2 * multipliers),
-    Dict(:alg => ETDRK4(krylov=true, m=15, iop=2), :dts => 1e-2 * multipliers),
-    Dict(:alg => ETDRK4(krylov=true, m=30, iop=0), :dts => 1e-2 * multipliers),
-    Dict(:alg => ETDRK4(krylov=true, m=30, iop=10), :dts => 1e-2 * multipliers),
-]
-labels = hcat(
-    "ETDRK3 (caching)",
-    "ETDRK4 (caching)",
-    "HochOst4 (caching)",
-    "ETDRK4 (m=15, iop=2)",
-    "ETDRK4 (m=30, iop=0)",
-    "ETDRK4 (m=30, iop=10)",
-)
-@time wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    print_names=true, names=labels, numruns=5, error_estimate=:l2,
-    save_everystep=false, saveat=saveat_wp, appxsol=test_sol, maxiters=Int(1e5));
-
-plot(wp, label=labels, markershape=:auto, title="ExpRK Methods, Low Tolerances")
-```
-
-#### Comparisons Between Families
+The second-derivative matrix is nonsymmetric, so the Krylov variants of ETDRK4
+can use incomplete orthogonalization. Compare the subspace dimension `m` and
+the number of previous vectors `iop` with cached exponential operators, ARKODE
+and FBDF. The exponential methods halve the time step at each point. The implicit
+methods vary their tolerances.
 
 ```julia
 abstols = 0.1 .^ (7:11)
 reltols = 0.1 .^ (4:8)
-multipliers = 0.5 .^ (0:4)
+dts = 1e-2 .* 0.5 .^ (0:4)
+fbdf_tols = 0.1 .^ (6:12)
 setups = [
-    Dict(:alg => ARKODE(Sundials.Implicit(), order=5, linear_solver=:GMRES)),
-    Dict(:alg => ETDRK3(), :dts => 1e-2 * multipliers),
-    Dict(:alg => ETDRK4(), :dts => 1e-2 * multipliers),
+    Dict(:alg => ETDRK3(), :dts => dts, :adaptive => false),
+    Dict(:alg => ETDRK4(), :dts => dts, :adaptive => false),
+    Dict(:alg => HochOst4(), :dts => dts, :adaptive => false),
+    Dict(:alg => ETDRK4(krylov = true, m = 15, iop = 2), :dts => dts, :adaptive => false),
+    Dict(:alg => ETDRK4(krylov = true, m = 30, iop = 0), :dts => dts, :adaptive => false),
+    Dict(:alg => ETDRK4(krylov = true, m = 30, iop = 2), :dts => dts, :adaptive => false),
+    Dict(:alg => ETDRK4(krylov = true, m = 30, iop = 10), :dts => dts, :adaptive => false),
+    Dict(:alg => ARKODE(Sundials.Implicit(), order = 5, linear_solver = :GMRES)),
+    Dict(:alg => FBDF(), :prob_choice => 2, :abstols => fbdf_tols, :reltols => fbdf_tols),
 ]
-labels = hcat("ARKODE (nondiagonal linsolve)", "ETDRK3", "ETDRK4")
-@time wp = WorkPrecisionSet(prob, abstols, reltols, setups;
-    print_names=true, names=labels, numruns=5, error_estimate=:l2,
-    save_everystep=false, saveat=saveat_wp, appxsol=test_sol, maxiters=Int(1e5));
+labels = [
+    "ETDRK3 (caching)", "ETDRK4 (caching)", "HochOst4 (caching)",
+    "ETDRK4 (m=15, iop=2)", "ETDRK4 (m=30, iop=0)",
+    "ETDRK4 (m=30, iop=2)", "ETDRK4 (m=30, iop=10)",
+    "ARKODE (GMRES)", "FBDF",
+]
+@time wp = WorkPrecisionSet([prob, prob_joined], abstols, reltols, setups;
+    print_names = true, names = labels, numruns = 5, error_estimate = :l2,
+    save_everystep = false, saveat = saveat_wp, appxsol = [test_sol, test_sol],
+    maxiters = Int(1e6));
 
-# Newton baseline, separate call on the combined problem for the reason given in the
-# high-tolerance section above.
-abstols_newton = 0.1 .^ (6:12); reltols_newton = abstols_newton
-@time wp_newton = WorkPrecisionSet(prob_full, abstols_newton, reltols_newton,
-    [Dict(:alg => FBDF())];
-    print_names=true, names=hcat("FBDF (Newton)"), numruns=5, error_estimate=:l2,
-    save_everystep=false, saveat=saveat_wp, appxsol=test_sol, maxiters=Int(1e6));
-
-p_low = plot(wp, label=labels, markershape=:auto, title="Between Families, Low Tolerances")
-plot!(p_low, wp_newton, label=hcat("FBDF (Newton)"), markershape=:auto)
+plot(wp, markershape = :auto, title = "Exponential and Implicit Methods, Low Tolerances")
 ```
 
 ```julia, echo = false
