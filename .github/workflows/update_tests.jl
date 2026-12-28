@@ -12,14 +12,11 @@ end
     @test WeeklyUpdateHelpers.update_branch_name("Example", "2026-08-25", "123") ==
         "update/Example/2026-08-25-123"
 
-    prs = [
-        (head = (ref = "unrelated",), number = 1),
-        (head = (ref = "update/Example/2026-08-18-99",), number = 2),
-    ]
-    @test WeeklyUpdateHelpers.find_update_pull_request(prs, "Example").number == 2
-    @test isnothing(WeeklyUpdateHelpers.find_update_pull_request(prs, "Other"))
-    legacy_prs = [(head = (ref = "Example",), number = 3)]
-    @test WeeklyUpdateHelpers.find_update_pull_request(legacy_prs, "Example").number == 3
+    branch = "update/Example/2026-08-18-99"
+    branches = ["unrelated", branch]
+    @test WeeklyUpdateHelpers.find_update_branch(branches, "Example") == branch
+    @test isnothing(WeeklyUpdateHelpers.find_update_branch(branches, "Other"))
+    @test WeeklyUpdateHelpers.find_update_branch([branches; "Example"], "Example") == "Example"
 
     # One directory per run: explicit request wins, otherwise rotate by week.
     dirs = ["Alpha", "Beta", "Gamma"]
@@ -70,18 +67,29 @@ end
 
         try
             WeeklyUpdateHelpers.add_update_worktree(
-                repo, worktree, "update/Example/2026-08-25-123";
+                repo, worktree, branch;
                 base_branch = "master"
             )
             manifest = joinpath(worktree, "benchmarks", "Example", "Manifest.toml")
             @test !WeeklyUpdateHelpers.has_changes(worktree, "benchmarks/Example")
+            output = IOBuffer()
+            WeeklyUpdateHelpers.write_update_outputs(
+                output, repo, branch, "Example"; existing = false
+            )
+            @test isempty(take!(output))
             write(manifest, "version = 2\n")
             @test WeeklyUpdateHelpers.has_changes(worktree, "benchmarks/Example")
             @test !WeeklyUpdateHelpers.has_changes(repo, "benchmarks/Example")
+            git(worktree, "commit", "-am", "Update Example")
+            WeeklyUpdateHelpers.write_update_outputs(
+                output, repo, branch, "Example"; existing = false
+            )
+            @test String(take!(output)) == "branch=$branch\ndirectory=Example\ncreate_pr=true\n"
         finally
             isdir(worktree) && git(repo, "worktree", "remove", "--force", worktree)
         end
 
+        @test !isdir(worktree)
         git(repo, "switch", "-c", "Example")
         write(joinpath(repo, "branch.txt"), "existing update\n")
         git(repo, "add", "branch.txt")
@@ -101,6 +109,11 @@ end
             @test isfile(joinpath(existing_worktree, "branch.txt"))
             @test isfile(joinpath(existing_worktree, "base.txt"))
             @test !WeeklyUpdateHelpers.has_changes(repo, ".")
+            output = IOBuffer()
+            WeeklyUpdateHelpers.write_update_outputs(
+                output, repo, "Example", "Example"; existing = true
+            )
+            @test String(take!(output)) == "branch=Example\ndirectory=Example\ncreate_pr=false\n"
         finally
             isdir(existing_worktree) &&
                 git(repo, "worktree", "remove", "--force", existing_worktree)
