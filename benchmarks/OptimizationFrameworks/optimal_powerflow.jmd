@@ -640,6 +640,7 @@ using ModelingToolkit, Optimization, OptimizationMOI
 import ModelingToolkit: ≲, unknowns
 import SymbolicIndexingInterface
 using SymbolicIndexingInterface: variable_symbols, all_variable_symbols, getname
+import Symbolics
 
 function build_opf_mtk_prob(dataset)
     (; data, ref) = dataset
@@ -670,20 +671,19 @@ function build_opf_mtk_prob(dataset)
         push!(ub, ref[:gen][i]["qmax"])
     end
     vars = vcat(vars, [pg[i] for i in keys(ref[:gen])], [qg[i] for i in keys(ref[:gen])])
-    i_inds, j_inds,
-    l_inds = maximum(first.(ref[:arcs])), maximum(getindex.(ref[:arcs], Ref(2))),
-    maximum(last.(ref[:arcs]))
-    ModelingToolkit.@variables p[1:i_inds, 1:j_inds, 1:l_inds]
-    ModelingToolkit.@variables q[1:i_inds, 1:j_inds, 1:l_inds]
+    arcs = ref[:arcs]
+    arc_index = Dict(arc => k for (k, arc) in enumerate(arcs))
+    ModelingToolkit.@variables p[1:length(arcs)]
+    ModelingToolkit.@variables q[1:length(arcs)]
 
-    for (l, i, j) in ref[:arcs]
-        push!(vars, p[l, i, j])
+    for (k, (l, _, _)) in enumerate(arcs)
+        push!(vars, p[k])
         push!(lb, -ref[:branch][l]["rate_a"])
         push!(ub, ref[:branch][l]["rate_a"])
     end
 
-    for (l, i, j) in ref[:arcs]
-        push!(vars, q[l, i, j])
+    for (k, (l, _, _)) in enumerate(arcs)
+        push!(vars, q[k])
         push!(lb, -ref[:branch][l]["rate_a"])
         push!(ub, ref[:branch][l]["rate_a"])
     end
@@ -700,14 +700,14 @@ function build_opf_mtk_prob(dataset)
         bus_loads = [ref[:load][l] for l in ref[:bus_loads][i]]
         bus_shunts = [ref[:shunt][s] for s in ref[:bus_shunts][i]]
         push!(cons,
-            sum(p[a...] for a in ref[:bus_arcs][i]) ~
+            sum(p[arc_index[a]] for a in ref[:bus_arcs][i]) ~
             (sum(pg[g] for g in ref[:bus_gens][i]; init = 0.0)) -
             (sum(load["pd"] for load in bus_loads; init = 0.0)) -
             sum(shunt["gs"] for shunt in bus_shunts; init = 0.0)*vm[i]^2
         )
 
         push!(cons,
-            sum(q[a...] for a in ref[:bus_arcs][i]) ~
+            sum(q[arc_index[a]] for a in ref[:bus_arcs][i]) ~
             (sum(qg[g] for g in ref[:bus_gens][i]; init = 0.0)) -
             (sum(load["qd"] for load in bus_loads; init = 0.0))
             +
@@ -717,13 +717,13 @@ function build_opf_mtk_prob(dataset)
 
     # Branch power flow physics and limit constraints
     for (i, branch) in ref[:branch]
-        f_idx = (i, branch["f_bus"], branch["t_bus"])
-        t_idx = (i, branch["t_bus"], branch["f_bus"])
+        f_idx = arc_index[(i, branch["f_bus"], branch["t_bus"])]
+        t_idx = arc_index[(i, branch["t_bus"], branch["f_bus"])]
 
-        p_fr = p[f_idx...]
-        q_fr = q[f_idx...]
-        p_to = p[t_idx...]
-        q_to = q[t_idx...]
+        p_fr = p[f_idx]
+        q_fr = q[f_idx]
+        p_to = p[t_idx]
+        q_to = q[t_idx]
 
         vm_fr = vm[branch["f_bus"]]
         vm_to = vm[branch["t_bus"]]
@@ -822,16 +822,23 @@ end
 
 # Given a ModelingToolkit.jl variable, translate it to the corresponding
 # name it has in the dataset
-function mtk_sym_to_name(sym)
+function mtk_sym_to_name(sym, arcs)
     sym = ModelingToolkit.unwrap(sym)
-    return string(getname(sym)) * "_" * join(ModelingToolkit.arguments(sym)[2:end], "_")
+    name = getname(sym)
+    inds = ModelingToolkit.arguments(sym)[2:end]
+    if name === :p || name === :q
+        l, i, j = arcs[Symbolics.value(only(inds))]
+        return "$(name)_$(l)_$(i)_$(j)"
+    end
+    return string(name) * "_" * join(inds, "_")
 end
 
 function test_mtk_prob(dataset, test_u0)
     prob = build_opf_mtk_prob(dataset)
+    arcs = dataset.ref[:arcs]
 
     syms_subset = variable_symbols(prob)
-    syms_names = map(mtk_sym_to_name, syms_subset)
+    syms_names = [mtk_sym_to_name(sym, arcs) for sym in syms_subset]
     subset_idxs = [dataset.var_lookup[name] for name in syms_names]
     sub_u0 = test_u0[subset_idxs]
 
@@ -841,7 +848,7 @@ function test_mtk_prob(dataset, test_u0)
     prob.f.cons(cons_buffer, sub_u0)
 
     all_syms = all_variable_symbols(prob)
-    all_syms_names = map(mtk_sym_to_name, all_syms)
+    all_syms_names = [mtk_sym_to_name(sym, arcs) for sym in all_syms]
     all_syms_idxs = [dataset.var_lookup[name] for name in all_syms_names]
     reordered_syms = similar(all_syms)
     for (sym, idx) in zip(all_syms, all_syms_idxs)
