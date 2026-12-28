@@ -13,25 +13,52 @@ on:
 
 jobs:
   update_weekly:
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
+      pull-requests: read
+      id-token: write
     steps:
-      - name: checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - name: update step
-        uses: julia-actions/setup-julia@v3
+          persist-credentials: false
+      - uses: julia-actions/setup-julia@da908477b5db94c10ffce8cfea9f2b3b9d5db687 # v3
         with:
           version: '1.12'
-      - name: Check for updates and create a PR
-        run: |
-              git config --local user.email "$(git log --format='%ae' HEAD^!)"
-              git config --local user.name "$(git log --format='%an' HEAD^!)"
-
-              julia .github/workflows/update_tests.jl
-              julia -e 'include(".github/workflows/update.jl")' ${{ secrets.GITHUB_TOKEN }}
+      - name: Test weekly update helpers
+        run: julia .github/workflows/update_tests.jl
+      - name: Prepare the update
+        id: prepare
         env:
           BENCHMARK_DIRECTORY: ${{ inputs.directory }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config --local user.name 'github-actions[bot]'
+          git config --local user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          julia .github/workflows/update.jl
+
+      # Precompilation can outlast the App token's one-hour lifetime.
+      - name: Get a repository token for the weekly updater
+        if: steps.prepare.outputs.branch != ''
+        id: updater
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.WEEKLY_UPDATE_CLIENT_ID }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Push the update and open a draft if needed
+        if: steps.prepare.outputs.branch != ''
+        env:
+          GH_TOKEN: ${{ steps.updater.outputs.token }}
+          BRANCH: ${{ steps.prepare.outputs.branch }}
+          DIRECTORY: ${{ steps.prepare.outputs.directory }}
+          CREATE_PR: ${{ steps.prepare.outputs.create_pr }}
+        run: |
+          git -c credential.helper='!gh auth git-credential' push origin "refs/heads/$BRANCH"
+          if [[ "$CREATE_PR" == true ]]; then
+            gh pr create --draft --head "$BRANCH" --base master \
+              --title "Updated $DIRECTORY for benchmarks" \
+              --body "The weekly updater ran \`Pkg.update()\` and \`Pkg.precompile(; strict = true)\` for \`benchmarks/$DIRECTORY\`. Please review this automated dependency refresh before merging."
+          fi

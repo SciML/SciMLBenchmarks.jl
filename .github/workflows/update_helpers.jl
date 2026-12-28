@@ -14,13 +14,20 @@ function update_branch_name(dir::AbstractString, date::AbstractString, run_id::A
     return "update/$dir/$date-$run_id"
 end
 
-function find_update_pull_request(prs, dir::AbstractString)
-    legacy = findfirst(pr -> pr.head.ref == dir, prs)
-    legacy !== nothing && return prs[legacy]
+function find_update_branch(branches, dir::AbstractString)
+    dir in branches && return dir
+    current = findfirst(startswith("update/$dir/"), branches)
+    return isnothing(current) ? nothing : branches[current]
+end
 
-    prefix = "update/$dir/"
-    current = findfirst(pr -> startswith(pr.head.ref, prefix), prs)
-    return current === nothing ? nothing : prs[current]
+function write_update_outputs(io, repo, branch, dir; existing::Bool)
+    head(ref) = readchomp(git_cmd(repo, "rev-parse", ref))
+    base = existing ? "origin/$branch" : "master"
+    head(branch) == head(base) && return
+    println(io, "branch=$branch")
+    println(io, "directory=$dir")
+    println(io, "create_pr=", !existing)
+    return nothing
 end
 
 """
