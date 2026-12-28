@@ -24,7 +24,6 @@ using LinearSolve
 using MPI
 using PETSc
 using SparseMatricesCSR   # loaded so the PETSc MPI extension is active
-using BenchmarkTools
 import SciMLBase
 
 # Pin every rank to a single BLAS/LAPACK thread. Parallelism in this benchmark must
@@ -107,28 +106,32 @@ function main()
         PETScExt.cleanup_petsc_cache!(cache)
         # Correctness gate — a fast wrong answer must not be reported.
         res = norm(A * sol.u - b) / norm(b)
-        if !(res < gate)
-            RANK == 0 && println(stderr, "RESIDUAL FAILURE: $res (gate $gate)")
+        if MPI.Allreduce(Int(res < gate), min, COMM) == 0
+            res < gate || println(stderr, "RESIDUAL FAILURE on rank $RANK: $res (gate $gate)")
             MPI.Barrier(COMM)
             exit(2)
         end
     end
 
-    # Timed solve: minimum wall-clock over samples, setup rebuilds each sample so
-    # we measure the full assemble→solve→gather cost (the honest end-to-end number).
-    # Budget is env-overridable: keep it small for fast local iteration; the
-    # dedicated benchmark runner can raise BENCH_SECONDS/BENCH_SAMPLES for tighter
-    # statistics on the published numbers. Strong-scaling *ratios* (T₁/T_P) are
-    # stable even with a short budget, so the default is deliberately cheap.
+    # PETSc solves are collective. A rank-local time limit can leave one rank
+    # waiting for a solve that the others will never start. Agree on the slowest
+    # rank's time for each sample and on when to stop taking samples.
     bench_seconds = parse(Float64, get(ENV, "BENCH_SECONDS", "5"))
     bench_samples = parse(Int, get(ENV, "BENCH_SAMPLES", "3"))
+    bench_seconds > 0 || error("BENCH_SECONDS must be positive")
+    bench_samples > 0 || error("BENCH_SAMPLES must be positive")
 
-    t = @belapsed begin
-        c = SciMLBase.init(LinearProblem($A, $b), $alg; abstol = $atol, reltol = $rtol)
-        s = solve!(c)
-        $PETScExt.cleanup_petsc_cache!(c)
-        s
-    end samples = bench_samples seconds = bench_seconds evals = 1
+    t = Inf
+    start = MPI.Wtime()
+    for _ in 1:bench_samples
+        MPI.Barrier(COMM)
+        t0 = MPI.Wtime()
+        c = SciMLBase.init(LinearProblem(A, b), alg; abstol = atol, reltol = rtol)
+        solve!(c)
+        PETScExt.cleanup_petsc_cache!(c)
+        t = min(t, MPI.Allreduce(MPI.Wtime() - t0, max, COMM))
+        MPI.Allreduce(MPI.Wtime() - start, max, COMM) >= bench_seconds && break
+    end
 
     # Recompute a residual + retcode + iteration count on a fresh solve for the
     # report line. sol.iters matters a lot for iterative solvers: the iteration
