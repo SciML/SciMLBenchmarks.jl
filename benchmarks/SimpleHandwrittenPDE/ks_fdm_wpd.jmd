@@ -260,27 +260,7 @@ labels = hcat(
 plot(wp, label=labels, markershape=:auto, title="Multirate Methods, High Tolerance")
 ```
 
-The measured curves make this a much harder problem for the explicit
-multirate members than Burgers, and the cross family references decide it.
-In the latest run the two adaptive BDF methods dominate the figure: `FBDF`
-takes roughly 7 to 13 milliseconds per solve across the whole sweep with
-errors from about `7e-4` down to `1e-7`, and `NordsieckBDF` is cheaper still
-(roughly 4 to 8 milliseconds) over the part of that range it reaches (down to
-about `1e-6`); both are several times to more than an order of magnitude
-cheaper than any other method at matched error. `Tsit5` on the joined problem
-runs at a stability capped, nearly constant 0.13 seconds or so while its error
-falls from about `7e-6` to `1e-8` for free, and `Rodas5P` reaches about `1e-7`
-in roughly a quarter of a second. Against that, the explicit multirate members
-are not competitive: `MREEF` needs about 1.3 seconds for `1e-8`, roughly ten
-times `Tsit5`'s cost at the same error, and every decade carries the `m = 32`
-micro stepping tax. Within the fixed step family the old reading still holds
-(`MRIGARKERK33a` and `CNAB2` tie near `1e-4`, the multirate members extend
-below the references' `2.4e-5` floor), `MRAB` is unusable here since the
-convection it freezes is not slow, and `MRIGARKERK45a` loses order at the
-loose end. With both components equally cheap there is nothing for the
-multirate structure to amortize; what these curves document is that the
-explicit members hold stability and order on a strongly stiff fast operator,
-and that adaptive single rate stiff solvers own this problem.
+Compare the explicit multirate methods with the single-rate references at matched error. The multirate methods use `m = 32` micro steps, and `MRAB` freezes the convection term over each macro step.
 
 The implicit multirate members treat the slow component implicitly, so for
 them the split is used in the reverse orientation: the stiff linear term
@@ -336,27 +316,7 @@ labels = hcat(
 plot(wp, label=labels, markershape=:auto, title="Implicit Multirate Methods")
 ```
 
-Within the split constrained comparison the reversed orientation works:
-`MRIGARKIRK21a` and `MRIGARKESDIRK34a` run clean order lines (in the latest
-run, the second order member from about `4e-4` in roughly 30 milliseconds to
-about `3e-8` in roughly 4 seconds, the third order member to about `6e-10` in
-roughly 15 seconds). The Krylov `KenCarp` references making the same term
-assignment stop at about `1e-4` (`KenCarp3`) and `4e-5` (`KenCarp4`) at
-roughly 0.15 seconds, and where their errors overlap with the multirate members
-the costs are comparable (for example `MRIGARKESDIRK34a` also needs about 0.15
-seconds for about `4e-5`); the multirate members' advantage is that they
-continue to much tighter errors. `MRIGARKESDIRK46a` is the cheapest member at
-mid accuracies but its error stops responding at the tightest pairs, so its
-tolerance is not a trustworthy control knob at that end. The cross family
-references cap the claim, though: `FBDF` on the joined problem reaches about
-`1e-7` in about 15 milliseconds and `Tsit5` reaches about `1e-9` in about 0.2
-seconds, so at matched error the free choice single rate methods beat the best
-multirate member by one to two orders of magnitude. The reading these curves
-support is narrow: among methods constrained to treat this split implicitly and
-explicitly by term, the solve decoupled members reach errors the Krylov IMEX
-references do not, at similar cost where both apply; once that constraint is
-dropped, an adaptive BDF or a stability capped explicit method solves the
-problem faster than any of them.
+The multirate and Krylov `KenCarp` methods use the same implicit and explicit term assignment. The single-rate references solve the joined problem. Compare costs at matched error and check which error ranges each sweep reaches.
 
 #### Comparisons Between Families
 

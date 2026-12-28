@@ -33,11 +33,11 @@ ms = [50, 100, 200, 320, 450]          # grid sides → N = 2.5e3 … 2.0e5
 
 ## Methodology
 
-CPU entries get the `SparseMatrixCSC` problem; the GPU entry gets the same
-matrix as `CuSparseMatrixCSR` with a `CuVector` right-hand side. Every timing is
-behind a correctness gate against a CPU reference solve. Re-solve updates `b` on
-the cache and calls `solve!` — for CUDSS this isolates its numeric backsolve
-exactly as UMFPACK/KLU's is isolated on the CPU.
+CPU solvers use a `SparseMatrixCSC`. CUDSS uses a `CuSparseMatrixCSR` and
+a device vector. Each solver first has to agree with the CPU reference.
+The first-solve measurement times `solve!` on a fresh cache, with `init` in
+untimed setup. Cached solves reuse the factorization and the same right-hand
+side. The H2D column measures conversion and transfer of the matrix separately.
 
 ```julia
 function bench_cpu(A, b, alg, ref)
@@ -112,20 +112,9 @@ end
 
 ## Reading the result
 
-Two questions decide GPU sparse direct, and the table answers both. First,
-does CUDSS's factor+solve beat the best CPU factorization at your size — and if
-it does, does the margin survive the H2D transfer when your matrix starts on the
-CPU? Second, in re-solve-dominated workloads (the common case), compare the
-re-solve columns alone: the matrix transfers once, so the H2D cost amortizes
-away and the backsolve throughput is the whole story.
-
-In the latest run, CUDSS's factor + first solve beats both CPU factorizations at
-every size, even with the H2D transfer added. Its re-solve is slower than the CPU
-backsolves at N = 2,500 and N = 10,000 and faster from N = 40,000 upward.
-
-Not shown: structures beyond 2-D FD grids, CUDSS's symbolic/numeric split
-across same-pattern refactorizations, and multi-GPU. Those belong to a follow-up
-once this baseline is published.
+Compare the first-solve columns at the same size. If the matrix starts on
+the CPU, include H2D in the GPU cost. For repeated solves with resident data,
+compare the cached columns. All times are in seconds.
 
 ## Appendix
 

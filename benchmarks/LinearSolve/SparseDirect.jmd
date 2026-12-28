@@ -9,13 +9,8 @@ given at the end) — including the new pure-Julia
 `SupernodalLUFactorization` (Schenk–Gärtner supernodal LU) — on finite-difference
 matrices in 1, 2, and 3 space dimensions, across sizes from 10 to ~40,000 unknowns.
 
-Two costs are reported separately, because real workloads pay them differently:
-
-* **First solve** — `init` + numeric factorization + triangular solve. What you pay
-  the first time, or every time if you throw the factorization away.
-* **Cached re-solve** — a new right-hand side through the *existing* factorization
-  via `solve!` on the cache. This is the cost that dominates ODE/nonlinear workflows,
-  and the reason LinearSolve's `init`/`solve!` API exists.
+The sweep times the first `solve!` and repeated calls on a warm cache
+separately.
 
 The **Default** line runs `LinearProblem` with no algorithm specified — it shows what
 LinearSolve's automatic selection actually picks for these matrices, so you can judge
@@ -91,10 +86,10 @@ cols = [:red, :blue, :green, :magenta, :gold, :brown, :turquoise, :orange, :blac
 
 For each matrix and algorithm we measure:
 
-1. `t_first`: `init` + `solve!` from scratch, fresh per sample. Includes symbolic
-   analysis, numeric factorization, and one triangular solve.
-2. `t_resolve`: `solve!` on the already-factorized cache. LinearSolve only refactors
-   when the matrix changes, so this isolates the backsolve.
+1. `t_first` times the first `solve!` on a fresh cache. BenchmarkTools runs
+   `init` in untimed setup for each sample.
+2. `t_resolve` times `solve!` on the factorized cache with the same right-hand
+   side.
 
 Every timed configuration is first checked for correctness (relative residual
 `< 1e-8`); a failing method is recorded as `NaN` and reported, never silently
@@ -226,18 +221,9 @@ Two things to look for, beyond the raw winner:
   Newton iterations); a method with cheap factorization wins one-shot solves. This is
   why the two phases are plotted separately.
 
-What this document does *not* show: fill-in (factor nnz), peak memory, and
-non-grid sparsity structures (see the SuiteSparse benchmark in this folder for
-structure variety). **ParU is omitted from this sweep entirely**: repeated ParU
-factorizations within one process ratchet Julia's GC allocation accounting
-upward irreversibly (its METIS ordering routes every allocation through the
-counted-malloc path, and `GC.gc(true)` does not reset the pressure). Once
-tripped, *every* allocation-heavy code path in the process slows to a crawl —
-one sweep run wedged inside a different solver's symbolic analysis purely as
-collateral damage. Standalone ParU solves are unaffected, and a capped variant
-(N ≤ 10,240) still poisoned the process for later sizes, so exclusion is the
-only honest option until the upstream issue is resolved. Found by this
-benchmark's own runs and reported upstream rather than silently plotted.
+The sweep covers grid matrices and omits fill-in and peak memory.
+ParU is excluded because repeated factorizations have interfered with
+Julia GC accounting and slowed later measurements in the same process.
 
 Matrices here are diagonally dominant FD discretizations —
 well-conditioned, no pivoting stress; conclusions transfer to problems of similar

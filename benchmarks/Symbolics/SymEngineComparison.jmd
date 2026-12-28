@@ -37,7 +37,7 @@ not memoize these operations.
 
 ```julia
 using SymEngine, SymbolicUtils, Symbolics, Chairmarks, Random,
-      CairoMakie, PrettyTables, OrderedCollections, PythonCall, CondaPkg
+      CairoMakie, PrettyTables, Markdown, OrderedCollections, PythonCall, CondaPkg
 
 const SU = SymbolicUtils
 tmin(b) = minimum(s -> s.time, b.samples)
@@ -278,9 +278,9 @@ se_expand_t = [tmin(@be SymEngine.expand($(e_x + e_y + e_z + e_w)^$n)) for n in 
 su_expand_t = [tmin(@be SU.expand($(s_x + s_y + s_z + s_w)^$n)) for n in expand_ns]
 sp_expand_t = [pytime(PYNS["sp_expand"](n)) for n in expand_ns]
 
-pretty_table(hcat(expand_ns, se_expand_t, su_expand_t, sp_expand_t);
+Markdown.parse(pretty_table(String, hcat(expand_ns, se_expand_t, su_expand_t, sp_expand_t);
     column_labels = ["n", "SymEngine (s)", "SymbolicUtils (s)", "SymPy (s)"],
-    backend = :html)
+    backend = :markdown))
 ```
 
 ```julia
@@ -316,9 +316,9 @@ su_diff_t = tmin(@be Symbolics.executediff($(Symbolics.Differential(s_x)), $s3_s
 sp_diff_t = pytime(PYNS["sp_diff"]())
 RESULTS["diff of expand((x^y+y^z+z^x)^50)"] = (se_diff_t, su_diff_t, sp_diff_t)
 
-pretty_table(hcat(["d/dx expand((x^y+y^z+z^x)^50)"], se_diff_t, su_diff_t, sp_diff_t);
+Markdown.parse(pretty_table(String, hcat(["d/dx expand((x^y+y^z+z^x)^50)"], se_diff_t, su_diff_t, sp_diff_t);
     column_labels = ["benchmark", "SymEngine (s)", "SymbolicUtils (s)", "SymPy (s)"],
-    backend = :html)
+    backend = :markdown))
 ```
 
 # Taylor series
@@ -344,10 +344,10 @@ su_series_t = tmin(@be su_series($ser_su, $s_x, 0, 15))
 sp_series_t = pytime(PYNS["sp_series"]())
 RESULTS["series(sin(cos(1+x)), 15 terms)"] = (se_series_t, su_series_t, sp_series_t)
 
-pretty_table(hcat(["series(sin(cos(1+x)), x=0, 15)"], se_series_t, su_series_t,
+Markdown.parse(pretty_table(String, hcat(["series(sin(cos(1+x)), x=0, 15)"], se_series_t, su_series_t,
                   sp_series_t);
     column_labels = ["benchmark", "SymEngine (s)", "SymbolicUtils (s)", "SymPy (s)"],
-    backend = :html)
+    backend = :markdown))
 ```
 
 # Substitution
@@ -374,10 +374,10 @@ su_trig_t = tmin(@be SU.substitute($trig_su, $(Dict(s_a => 1, s_b => 2, s_c => 3
 sp_trig_t = pytime(PYNS["sp_trig_subs"]())
 RESULTS["substitute trig product {a,b,c}"] = (se_trig_t, su_trig_t, sp_trig_t)
 
-pretty_table(hcat(["{a,b,c} -> {1,2,3} in trig product"], se_trig_t, su_trig_t,
+Markdown.parse(pretty_table(String, hcat(["{a,b,c} -> {1,2,3} in trig product"], se_trig_t, su_trig_t,
                   sp_trig_t);
     column_labels = ["benchmark", "SymEngine (s)", "SymbolicUtils (s)", "SymPy (s)"],
-    backend = :html)
+    backend = :markdown))
 ```
 
 Then substitution in a large random expression: the generator consumes 10^5
@@ -442,12 +442,14 @@ sp_sub_sparse_t = pytime(PYNS["sp_sub_sparse"]())
 RESULTS["substitute 10^5-draw random expr (sparse rule)"] =
     (se_sub_sparse_t, min(su_sub_sparse_ref_t, su_sub_sparse_ir_t), sp_sub_sparse_t)
 
-pretty_table(
+Markdown.parse(pretty_table(String,
     hcat(["SymEngine", "SymbolicUtils", "SymPy"],
          [se_nodecount(rt_se), su_nodecount(rt_su), pyconvert(Int, PYNS["rt_nodes"])]);
-    column_labels = ["package", "realized tree nodes"], backend = :html)
+    column_labels = ["package", "realized tree nodes"], backend = :markdown))
+```
 
-pretty_table(
+```julia
+Markdown.parse(pretty_table(String,
     hcat(["dense rule", "sparse rule"],
          [se_sub_dense_t, se_sub_sparse_t],
          [su_sub_dense_ref_t, su_sub_sparse_ref_t],
@@ -455,7 +457,7 @@ pretty_table(
          [sp_sub_dense_t, sp_sub_sparse_t]);
     column_labels = ["workload", "SymEngine subs (s)",
                      "SU Substituter (s)", "SU IRSubstituter (s)", "SymPy subs (s)"],
-    backend = :html)
+    backend = :markdown))
 ```
 
 ```julia
@@ -559,7 +561,7 @@ sp_sv_dissim_t = pytime(PYNS["sp_sv_dissim"]())
 RESULTS["variable search (dissimilar exprs)"] =
     (se_sv_dissim_t, min(su_sv_dissim_ref_t, su_sv_dissim_ir_t), sp_sv_dissim_t)
 
-pretty_table(
+Markdown.parse(pretty_table(String,
     hcat(["common subtree", "dissimilar"],
          [se_sv_common_t, se_sv_dissim_t],
          [su_sv_common_ref_t, su_sv_dissim_ref_t],
@@ -568,7 +570,7 @@ pretty_table(
     column_labels = ["workload", "SymEngine free_symbols (s)",
                      "SU search_variables! (s)", "SU + IRStructure (s)",
                      "SymPy free_symbols (s)"],
-    backend = :html)
+    backend = :markdown))
 ```
 
 ```julia
@@ -596,10 +598,8 @@ repeatedly to `sin(1)`) to double precision. SymEngine evaluates the tree in
 C++. The other two packages cannot use their built-in evaluators here:
 SymbolicUtils' recursive `evaluate` overflows the stack, and SymPy's `evalf`
 re-evaluates each `Pow`'s base at increasing working precision, which makes
-it exponential in the nesting depth (roughly 4x slower per level on this
-expression, measured separately when this benchmark was written). Both
-therefore use the
-same bottom-up postorder-traversal approach -- `su_eval_double` on the
+its cost grow exponentially with nesting depth. Both use the same bottom-up
+postorder traversal -- `su_eval_double` on the
 Julia side, `eval_double` in Python -- so this measures the practical cost
 of deep-tree evaluation in each system.
 
@@ -655,9 +655,9 @@ RESULTS["eval_double of 10000-deep expr"] = (se_eval_t, su_eval_t, sp_eval_t)
     rtol = 1e-10)
 @assert isapprox(su_eval_double(deep_su), sp_eval_v; rtol = 1e-10)
 
-pretty_table(hcat(["eval_double(10000-deep nest)"], se_eval_t, su_eval_t, sp_eval_t);
+Markdown.parse(pretty_table(String, hcat(["eval_double(10000-deep nest)"], se_eval_t, su_eval_t, sp_eval_t);
     column_labels = ["benchmark", "SymEngine (s)", "SymbolicUtils (s)", "SymPy (s)"],
-    backend = :html)
+    backend = :markdown))
 ```
 
 # Compiled function evaluation
@@ -774,13 +774,13 @@ sp_call_t = pytime(PYNS["sp_call"]())
 sp_call_cse_t = pytime(PYNS["sp_call_cse"]())
 RESULTS["compiled call (CSE)"] = (se_call_cse_t, su_call_cse_t, sp_call_cse_t)
 
-pretty_table(
+Markdown.parse(pretty_table(String,
     hcat(["init (no CSE)", "init (CSE)", "call (no CSE)", "call (CSE)"],
          [se_codegen_t, se_codegen_cse_t, se_call_t, se_call_cse_t],
          [su_codegen_t, su_codegen_cse_t, su_call_t, su_call_cse_t],
          [sp_codegen_t, sp_codegen_cse_t, sp_call_t, sp_call_cse_t]);
     column_labels = ["benchmark", "SymEngine (s)", "SymbolicUtils (s)", "SymPy (s)"],
-    backend = :html)
+    backend = :markdown))
 ```
 
 # Summary
@@ -795,9 +795,9 @@ names = collect(keys(RESULTS))
 se_t = [RESULTS[n][1] for n in names]
 su_t = [RESULTS[n][2] for n in names]
 sp_t = [RESULTS[n][3] for n in names]
-pretty_table(hcat(names, se_t, su_t, sp_t);
+Markdown.parse(pretty_table(String, hcat(names, se_t, su_t, sp_t);
     column_labels = ["benchmark", "SymEngine (s)", "SymbolicUtils (s)",
-                     "SymPy (s)"], backend = :html)
+                     "SymPy (s)"], backend = :markdown))
 ```
 
 ```julia

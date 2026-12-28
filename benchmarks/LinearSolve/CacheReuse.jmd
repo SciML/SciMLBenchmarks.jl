@@ -17,7 +17,7 @@ this. This benchmark quantifies what it's worth, for each algorithm family:
    (this path exercises the recent direct-BLAS workspace reuse and sparse
    symbolic-reuse work in LinearSolve v5).
 
-Also reported: **allocations per cached re-solve** — for direct methods a warm cache
+Also reported: **bytes allocated per cached re-solve** — for direct methods a warm cache
 should allocate (near) zero, which is what makes the API safe inside tight loops.
 
 CI budget note: one fixed problem size per family (dense and sparse), three modes,
@@ -140,7 +140,7 @@ end
 
 ```julia
 using Printf
-println("alg           | family |  naive (s) | new-b (s) | new-A (s) | b-speedup | A-speedup | allocs/solve")
+println("alg           | family |  naive (s) | new-b (s) | new-A (s) | b-speedup | A-speedup | bytes/solve")
 println("--------------+--------+------------+-----------+-----------+-----------+-----------+-------------")
 for r in results
     @printf("%-13s | %-6s | %10.3g | %9.3g | %9.3g | %8.1fx | %8.2fx | %d\n",
@@ -196,24 +196,13 @@ end
 
 ## Reading the result
 
-* **new-b speedup is the headline.** For direct methods this is
-  factor-time / backsolve-time — in the latest run between about 6× (Sparspak) and
-  about 100× (dense LU), and more than 20× for every backend except Sparspak and
-  SupernodalLU. If your workload solves against many right-hand sides (adjoints,
-  multiple loads), the cache API is the difference.
-* **new-A speedup measures symbolic reuse.** Same-pattern refactorization skips
-  ordering/analysis; how much that's worth varies by algorithm (in the latest run,
-  from about 1.1× to about 2.6×, largest for SupernodalLU) — this column is
-  effectively a benchmark of each backend's refactorization path.
-* **allocs/solve near zero** is what makes `solve!` safe inside hot loops. In the
-  latest run every backend allocates nothing on a warm re-solve except Sparspak
-  and ParU. Sparspak allocates about 1 MB per solve (three length-`N` temporaries
-  inside Sparspak's own triangular solve; `ldiv!` on a `sparspaklu` factorization
-  allocates the same amount outside LinearSolve). ParU allocates about 0.64 MB
-  (`2 · 8N` plus a few bytes), which is the two length-`N` copies that LinearSolve's
-  wrapper makes of `b` and of the solution on every call
-  ([LinearSolve.jl#1343](https://github.com/SciML/LinearSolve.jl/pull/1343)
-  passes them to ParU directly).
+* **b-speedup** divides the fresh solve time by the cached time for a new
+  right-hand side. Direct solvers can reuse the factorization.
+* **A-speedup** uses the cached time after changing matrix values while
+  retaining the sparsity pattern. It measures the benefit of reusing
+  symbolic analysis and workspace.
+* **bytes/solve** reports bytes allocated by a warm `solve!` with unchanged
+  inputs, as measured by `@allocated`.
 * **`cache.A = X` aliasing differs by backend.** Some factorizations (RFLU, MKL LU)
   factorize the assigned array in place, destroying it; others (LU) copy into a
   reused workspace. If you need your matrix afterwards, assign a copy. This

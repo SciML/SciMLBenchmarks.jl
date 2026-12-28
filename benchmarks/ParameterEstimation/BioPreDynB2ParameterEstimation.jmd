@@ -351,37 +351,9 @@ evolution) and `GN_CRS2_LM` (NLopt's controlled random search), we
 include `ParallelPSOArray` from
 [ParallelParticleSwarms.jl](https://github.com/SciML/ParallelParticleSwarms.jl),
 a particle-swarm optimizer aimed at high-dimensional problems like this
-one. `ParallelParticleSwarms.jl` also ships `SerialPSO` (which errors
-here with a `Random.Sampler` `MethodError`) and a built-in `HybridPSO`
-that pairs PSO with a gradient-based local polish (`SimpleLBFGS` by
-default) in one call — a natural fit for exactly the two-stage
-global-then-local approach used later in this benchmark. An earlier
-version of this benchmark reported `HybridPSO` as broken on the
-registered release; that was wrong. Reading `ParallelParticleSwarms`'s
-source directly shows `HybridPSOCache` and its `solve!` methods for both
-`SimpleLBFGS` and `BFGS` local refinement are present in v1.6.2, and
-`HybridPSO` does work correctly with its actual default swarm
-(`ParallelPSOKernel`) — confirmed on a small test problem. The earlier
-`MethodError` came from our own nonstandard substitution: we had swapped
-in `ParallelPSOArray` as `HybridPSO`'s inner swarm to "isolate" what we
-assumed was a swarm-independent bug, but `ParallelPSOArray` (unlike
-`ParallelPSOKernel`/`ParallelSyncPSOKernel`) has no custom
-`SciMLBase.init`, so it falls back to a generic `OptimizationBase` cache
-that doesn't support the calling convention `HybridPSO`'s `solve!`
-relies on — an artifact of that substitution, not a real library defect.
-
-`HybridPSO`'s default swarm also requires `SArray`-typed bounds and
-initial guess (`ParallelPSOKernel`'s `init` asserts `prob.u0 isa SArray`),
-so using it here means passing `p_nom`/`p_lower`/`p_upper` as
-`StaticArrays.SVector`s of length 116 instead of `Vector`s. At that
-dimension this did not finish: a test run with a modest budget did not
-return within two hours and was killed, consistent with the
-`StaticArrays`/`KernelAbstractions`-based kernels underlying `HybridPSO`
-not scaling to 116 static parameters in practical compile/run time (it
-worked fine on a 20-parameter test problem). We therefore chain
-`ParallelPSOArray` with `LN_BOBYQA`/`LD_LBFGS` manually below instead,
-which needs no `SArray` conversion and has no such blowup at this
-dimension. `ParallelPSOArray` does not yet support the `callback`
+one. The array implementation accepts the vector bounds and initial
+guess used here. We apply local refinement separately so that each global
+optimizer can be paired with the same two local methods. `ParallelPSOArray` does not yet support the `callback`
 keyword used below for the other optimizers, so its per-iteration
 history isn't available for the convergence plot, only its final result.
 
@@ -483,41 +455,7 @@ res_pso_lbfgs, losses_pso_lbfgs, times_pso_lbfgs = polish_grad(
     res_pso.u, "ParallelPSOArray -> LD_LBFGS")
 ```
 
-`LD_LBFGS` does make some progress from every starting point, but far
-less efficiently than `LN_BOBYQA`: 50 gradient iterations take about as
-much wall-clock time as 5000 `LN_BOBYQA` iterations from the same start,
-yet consistently reaches a noticeably worse final cost regardless of
-which global optimizer it polishes — consistent with the penalty
-discontinuities limiting how far a gradient/line search can trust the
-local slope before it needs to re-evaluate.
-
-Is this specific to `LD_LBFGS`'s particular implementation, or does any
-derivative-based local method struggle here? We checked directly (outside
-this benchmark's executed script, since — see below — its cost made
-including it here impractical) using `SimpleLBFGS`, the exact bounded
-L-BFGS-with-Strong-Wolfe-line-search algorithm `HybridPSO` itself pairs
-PSO with by default; unlike `HybridPSO`'s own kernel-based PSO stage,
-`SimpleLBFGS`'s solver runs on ordinary `Vector`s and isn't affected by
-the `SArray` scaling limitation described above, so it could be tested
-independently of `HybridPSO`. From the same three starting points used
-above, `SimpleLBFGS` made *less* progress than `LD_LBFGS` in a comparable
-or smaller number of iterations, and typically returned
-`ReturnCode.Failure` rather than converging or hitting `MaxIters` —
-consistent with the same explanation given above for `LD_LBFGS`: the
-`DomainError`-penalized `1e20` regions violate the smoothness a line
-search assumes, and `SimpleLBFGS`'s more aggressive Strong Wolfe search
-trips on this at least as often as `LD_LBFGS`'s own NLopt step
-heuristics. It was also far more expensive per iteration than `LD_LBFGS`
-here — one 5-iteration test run took over an hour, since each failed
-Wolfe-condition check inside a single L-BFGS step can trigger many more
-dual-number ODE solves via the line search's own internal iteration
-budget — which is why it isn't included as an executed step in this
-benchmark: at the 50-iteration budget used for `LD_LBFGS` above, it would
-likely run for many hours per starting point. So the derivative-based
-disadvantage documented here isn't an artifact of our particular choice
-of `LD_LBFGS`; the "standard" `SimpleLBFGS` alternative fares no better
-on this problem's discontinuous penalty landscape, and costs substantially
-more to run besides.
+Compare the computed costs and timings of `LD_LBFGS` and `LN_BOBYQA` from each starting point. The objective assigns a finite penalty in regions where the ODE solve fails, which can create discontinuities for gradient and line-search methods.
 
 ```julia
 df = DataFrame(
@@ -606,36 +544,9 @@ the runs here are best read as relative comparisons between optimizers
 given a fixed, modest evaluation budget rather than as fully converged
 fits.
 
-Two practical findings stand out. First, derivative-free local
-refinement (`LN_BOBYQA`) substantially outperforms a derivative-based
-method (`LD_LBFGS` with a `ForwardDiff` gradient) on this problem, both
-in solution quality and iteration cost, and consistently so from all
-three global-search starting points (BBO, `GN_CRS2_LM`, and
-`ParallelPSOArray`) — the gradient method does make real progress from
-every start, but each of its iterations is both far more expensive
-(a dual-number-propagated ODE solve vs. a single real one) and less
-productive, consistent with the `DomainError`-penalized regions of the
-search space making the landscape locally discontinuous in a way that
-limits how much a local slope can be trusted. This isn't specific to
-`LD_LBFGS`'s particular implementation: `SimpleLBFGS` — the exact
-bounded L-BFGS-with-Strong-Wolfe algorithm `HybridPSO` itself uses for
-local refinement — was checked directly (outside this benchmark's
-executed script, for the runtime reasons given above) from the same
-starting points and did no better, typically returning
-`ReturnCode.Failure` rather than converging, while also costing far more
-per iteration. So the derivative-based disadvantage documented here
-reflects this problem's discontinuous penalty landscape, not an
-artifact of our particular choice of local solver. Second,
-`ParallelParticleSwarms.jl`'s `ParallelPSOArray` is a viable additional
-global optimizer for this kind of high-dimensional problem. Its
-`HybridPSO` would be a natural fit for the local-refinement step done
-manually here (it pairs PSO with `SimpleLBFGS` in one call), and does
-work correctly with its default swarm at moderate dimension, but its
-`SArray`-based kernels did not finish within two hours at this problem's
-116-parameter scale — a practical scaling limit rather than a missing
-or broken feature. `SerialPSO` separately errors with a
-`Random.Sampler` `MethodError`; neither issue is specific to how this
-benchmark uses the package.
+For each global optimizer, compare the cost before and after each local
+refinement against the additional time spent. The plots use the best cost
+seen so far.
 
 ```julia, echo = false
 using SciMLBenchmarks

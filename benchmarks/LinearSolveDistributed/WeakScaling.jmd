@@ -4,12 +4,8 @@ author: Jash
 priority: 85
 ---
 
-**Weak scaling** grows the problem with the number of ranks, holding the work per
-rank fixed. It answers the question distributed solvers actually exist for: *can I
-solve a proportionally bigger problem in the same wall-clock time by adding
-hardware?* Strong scaling (the sibling document) fixes the problem and asks for
-speedup; weak scaling is usually the more honest test for memory-bound sparse
-solves, because per-rank working set stays constant by construction.
+**Weak scaling** asks how elapsed time changes as the problem grows in
+proportion to the number of ranks. Strong scaling holds problem size fixed.
 
 We solve 2-D finite-difference Laplacians with PETSc's CG under GAMG via
 `LinearSolve.jl`'s `PETScAlgorithm`, with the target unknown count proportional to
@@ -105,13 +101,9 @@ p
 
 ## Reading the result
 
-Flat iteration counts with efficiency near 100% would be the ideal weak-scaling
-result: the solver does proportionally more work in the same time as ranks are
-added. Efficiency decay isolates *parallel* overhead (communication, setup),
-since constant per-rank work removes the serial-fraction confound that
-complicates strong scaling. The latest run falls well short of that ideal: the
-iteration count grows only slightly (14 to 16 over an 8× larger problem), but weak
-efficiency drops to about 62% at 2 and 4 ranks and to about 50% at 8 ranks.
+Read weak efficiency alongside the iteration count. Ideal weak scaling keeps
+the elapsed time constant as the problem grows in proportion to the rank count.
+A change in iterations also changes the amount of solver work per rank.
 
 Two caveats bound what this document can show. First, the
 replicated-input path makes every rank assemble the *full* matrix, so the

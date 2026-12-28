@@ -31,15 +31,7 @@ problem particularly challenging — in the original IVP Test Set benchmarks, ma
 Fortran solvers (RADAU, RADAU5, MEBDFDAE, MEBDFI) fail at all tolerances. Only BIMD, DASSL, GAMD,
 and PSIDE-1 succeed, and even those only at loose tolerances.
 
-**ModelingToolkit Index Reduction:** This is an index-2 DAE. ModelingToolkit's Pantelides
-algorithm successfully reduces it to index-1, collapsing 9 unknowns to 6 (the transistor
-charges $Y_{T2}$, $Y_{T3}$, the node potentials $U_2$, $U_3$ and their dummy derivatives). However, the index-reduced system introduces
-explicit derivatives of the piecewise charge functions $Q_G$, $Q_S$, $Q_D$, which have
-discontinuous first-order partial derivatives at the MOS operating-region boundaries.
-Rodas5P, the implicit ODE solver tested below, fails on the reduced system, which we
-attribute to the resulting non-smooth algebraic constraints. The MTK formulation is
-included below to demonstrate the structural analysis; the WPD benchmarks use the direct
-DAE residual form with IDA and DASKR.
+**ModelingToolkit Index Reduction** reduces this index-2 DAE to index-1, with 6 unknowns. The reduced system includes derivatives of the piecewise charge functions $Q_G$, $Q_S$ and $Q_D$, which are discontinuous at MOS operating-region boundaries. The MTK formulation demonstrates structural analysis. The work-precision benchmarks use the direct DAE residual form with IDA and DASKR.
 
 ```julia
 using OrdinaryDiffEq, DiffEqDevTools, Sundials, RecursiveArrayTools,
@@ -269,11 +261,7 @@ println("MTK index reduction: $(9) original → $(length(unknowns(sys))) unknown
 println("States: ", unknowns(sys))
 ```
 
-The index-reduced ODEProblem is an index-1 DAE in mass-matrix form. Its RHS involves the
-partial derivatives `dqgate_i`, `dqsrc_i`, `dqdrain_i`, which are discontinuous at the MOS
-operating-region boundaries ($V_{gb} = V_{fb}$, $V_{gs} = V_{te}$), and Rodas5P fails on it:
-in the latest run it returns `Unstable` after 8 steps at $t = 6 \times 10^{-8}$ (60 ns, the
-end of the first input ramp).
+The index-reduced ODEProblem is an index-1 DAE in mass-matrix form. Its RHS involves the partial derivatives `dqgate_i`, `dqsrc_i` and `dqdrain_i`, which are discontinuous at the MOS operating-region boundaries ($V_{gb} = V_{fb}$, $V_{gs} = V_{te}$). The solve below reports the outcome for Rodas5P.
 
 ```julia
 mtkprob = ODEProblem(sys, [], tspan)
@@ -302,9 +290,7 @@ M = \begin{pmatrix}
 \end{pmatrix}
 ```
 
-**Note:** Standard mass-matrix ODE solvers (Rodas4, Rodas5P, FBDF, QNDF, RadauIIA5)
-return `Unstable` on this index-2 problem. The mass-matrix form is included for documentation
-but the work-precision benchmarks use only the DAE residual form.
+The mass-matrix form is included for documentation. The work-precision benchmarks use only the DAE residual form.
 
 ```julia
 function charge_pump_rhs!(du, u, p, t)
@@ -475,11 +461,7 @@ k9 = argmax([e[9] for e in ida_err])
 println("  largest y[9] error at t = $(ida_sol.t[k9]) (phase $(mod(ida_sol.t[k9], DELTAT_PULSE) * 1e9) ns)")
 ```
 
-The exact solution reproduces $y_1, \dots, y_8$ of the GAMD reference exactly and $y_9$ to a
-relative error of $6.1 \times 10^{-6}$. IDA at $5 \times 10^{-4}$ follows the charges and
-$U_1$ closely, but its current has a maximum error of $2.8 \times 10^{-3}$ A, as large as the
-current itself. The error peaks at 119.9 ns into a period, where the transistor switches off
-during the falling ramp and the current jumps.
+The output above compares the exact solution with the GAMD reference and reports IDA errors for each component. The current can jump when the transistor switches off during the falling ramp.
 
 ## Solution Plots
 
@@ -504,17 +486,9 @@ plot(t_grid, [u[1] for u in exact_ref.u],
 
 ## Omissions
 
-This is one of the hardest problems in the IVP Test Set. The following solver classes
-are **not** included in the WPD because they fail on this index-2 system:
+The work-precision diagrams use the DAE residual form with `tstops`. The omitted configurations and tolerance choices reflect the difficulty of this index-2 system and its switching points.
 
-- **Mass-matrix ODE solvers** (Rodas4, Rodas5P, FBDF, QNDF, RadauIIA5): all return `Unstable`
-- **DASSL.dassl()**: returns without progressing (2 steps, initial conditions unchanged)
-- **DFBDF**: returns `Unstable`
-- **IDA without `tstops`**: returns `MaxIters` (cannot pass the first discontinuity at $t = 50\,\text{ns}$)
-- **DASKR at tolerances below $10^{-3}$**: `ConvergenceFailure`
-- **IDA at tolerances of $10^{-4}$ and below**: `Unstable` at $t \approx 1.2 \times 10^{-7}$
-  ($10^{-4}$) or `ConvergenceFailure` at $t \approx 5.01 \times 10^{-8}$ ($10^{-5}$ to
-  $10^{-8}$), both at points where the transistor switches operating region
+The mass-matrix ODE solvers, `DASSL.dassl()`, `DFBDF` and IDA without `tstops` are excluded from the diagrams. The input has a derivative discontinuity at $t = 50\,\text{ns}$, and the transistor also switches operating regions.
 
 ## Work-Precision Benchmarks
 
@@ -534,17 +508,9 @@ for tol in 1.0 ./ 10.0 .^ (1:3),
 end
 ```
 
-IDA completes every tolerance. DASKR does not produce a single point in the final-value
-diagram:
+The printed return codes above show which solves reach the end of the interval.
 
-- At $10^{-1}$, DASKR stops with `ConvergenceFailure` at $t \approx 1.01 \times 10^{-6}$
-  (`ABS(H)=HMIN`). It fails there with `save_everystep = true` as well, so this is a genuine
-  solver failure at that tolerance.
-- At $10^{-2}$ and $10^{-3}$, DASKR returns `MaxIters` with only the initial point saved. With
-  `save_everystep = false`, each DDASKR call integrates to $t_{end}$, and DDASKR returns after 500
-  internal steps expecting to be called again. The DASKR.jl wrapper (v3.2.0) treats that return
-  as final. With `save_everystep = true`, the same solves reach $t_{end}$. The timeseries diagram
-  below saves every step, so it contains these two DASKR points.
+DDASKR returns control after 500 internal steps. DASKR.jl v3.2.0 treats that return as final when `save_everystep = false`, whereas saving every step allows the wrapper to resume. The timeseries diagram below saves every step.
 
 ### Loose Tolerances (Final-Value Error)
 
@@ -585,12 +551,7 @@ plot(wp, title = "Charge Pump DAE — Loose Tolerances (L₂ Timeseries)")
 
 ### Conclusion
 
-Against the exact solution, IDA's final-value error drops from about $2 \times 10^{-2}$ at
-tolerances $10^{-1}$ and $10^{-2}$ to below $10^{-6}$ at $10^{-3}$. DASKR fails at $10^{-1}$
-and, with `save_everystep = false`, stops at the first 500-step return at $10^{-2}$ and
-$10^{-3}$. In the timeseries diagram, where every step is saved, DASKR reaches $t_{end}$ at
-$10^{-2}$ and $10^{-3}$, with smaller errors than IDA at the same tolerances and longer run
-times.
+Compare the diagrams against the exact solution. The timeseries diagram saves every step, unlike the final-value diagram.
 
 ```julia, echo = false
 using SciMLBenchmarks
