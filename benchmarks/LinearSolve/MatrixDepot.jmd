@@ -11,6 +11,12 @@ they have no solution to time; ParU also segfaults on at least one of them
 (`Pajek/GD01_b`), which would end the whole document. Pattern-only and integer matrices
 are converted to `Float64`.
 
+Alongside the default solves, two series measure the cost and accuracy of
+additional safeguards. SupernodalLU uses structural matching to reduce the
+need for pivot perturbations. MKL Pardiso uses `iparm[8] = 4` to allow up
+to four iterative refinement steps. Each setting applies to every matrix
+in its series and its cost is included in the timing.
+
 ```julia
 using BenchmarkTools, Random, VectorizationBase, Statistics
 using LinearAlgebra, SparseArrays, LinearSolve, Sparspak
@@ -37,13 +43,13 @@ algs = [
     SupernodalLUFactorization(),
     MKLPardisoFactorize(),
     SparspakFactorization(),
-    ParUFactorization()
+    ParUFactorization(),
+    SupernodalLUFactorization(matching = true),
+    MKLPardisoFactorize(iparm = [(8, 4)])
 ]
 algnames = ["UMFPACK", "KLU", "PureKLU", "PureUMFPACK", "SupernodalLU",
-    "Pardiso", "Sparspak", "ParU"]
+    "Pardiso", "Sparspak", "ParU", "SupernodalLU (matching)", "Pardiso (iparm[8] = 4)"]
 algnames_transpose = reshape(algnames, 1, length(algnames))
-
-cols = [:red, :blue, :green, :magenta, :turquoise, :orange, :purple, :cyan] # one color per alg
 
 # Filter on the (already-local) index metadata rather than downloading everything:
 # square matrices (`m == n`) with at most 100 rows. `mdlist` returns the names as a
@@ -187,7 +193,7 @@ for z in 1:nmatrices
         display(p)
         =#
 
-        println("successfully factorized $(currMTX) ($(count(!isnan, times[z, :]))/$(length(algs)) backends)")
+        println("successfully factorized $(currMTX) ($(count(!isnan, times[z, :]))/$(length(algs)) configurations)")
     catch e
         println("$(currMTX) failed to factorize.")
         println(e)
@@ -208,17 +214,17 @@ bandedness_twenty = replace(bandedness_twenty, 0 => 1e-10)
 matrix_size = matrix_size[kept]
 
 println("$(count(kept)) of $nmatrices matrices are nonsingular and timed.")
-println("Solves rejected by the correctness gate (per backend):")
+println("Solves rejected by the correctness gate (per configuration):")
 for j in 1:length(algs)
     println("  $(rpad(algnames[j], 14)) $(count(isnan, times[:, j]))")
 end
 ```
 
 The summary above counts the matrices timed and the rejections for each
-backend. A timing requires a non-failure return code and a relative residual
+configuration. A timing requires a non-failure return code and a relative residual
 below `1e-6` or within a factor of ten of the dense reference residual.
 Rejected solves have `NaN` times. Each mean below uses only the accepted
-times for that backend, so the sets of matrices can differ.
+times for that configuration, so the sets of matrices can differ.
 
 ```julia
 meantimes = [mean(filter(!isnan, times[:, j])) for j in 1:length(algs)]

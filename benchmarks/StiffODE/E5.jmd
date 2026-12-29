@@ -71,7 +71,10 @@ probstatic = ODEProblem{false}(e5, SVector{4}(u0), tspan)
 probbig = ODEProblem{true, SciMLBase.FullSpecialize}(e5!, big.(u0), big.(tspan))
 
 # Generate reference solution
-sol = solve(probbig, Rodas5P(), abstol = 1/10^60, reltol = 1/10^30)
+sol = solve(probbig, OrdinaryDiffEqFIRK.RadauIIA9(), abstol = big"1e-60", reltol = big"1e-30")
+@assert SciMLBase.successful_retcode(sol) "E5 reference solve failed: $(sol.retcode)"
+@assert last(sol.t) == last(probbig.tspan) "E5 reference solve did not reach the endpoint"
+@assert all(u -> all(isfinite, u), sol.u) "E5 reference solution contains nonfinite values"
 probs = [prob, probstatic]
 test_sol = [sol, sol]
 

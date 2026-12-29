@@ -32,8 +32,8 @@ operation, the closest practical equivalent is used and noted.
 SymPy workloads run in Python via PythonCall.jl and are timed in Python with
 `time.perf_counter` (minimum over samples, matching the `Chairmarks`
 minimum used for the Julia timings). SymPy caches many results internally,
-so its caches are cleared before each timed sample -- the Julia packages do
-not memoize these operations.
+so its caches are cleared before each timed sample. The Julia measurements
+use warmed inputs and package caches.
 
 ```julia
 using SymEngine, SymbolicUtils, Symbolics, Chairmarks, Random,
@@ -256,14 +256,9 @@ pytime1(f::Py) = pyconvert(Float64, PYNS["time_once"](f))
 # Polynomial expansion
 
 `expand((x + y + z + w)^n)` -- dense multinomial expansion. This is the
-canonical symengine benchmark and plays to the compiled C++ kernel;
-SymbolicUtils' `expand` routes through DynamicPolynomials.jl, and SymPy's
-through its own pure-Python multinomial expansion.
-
-Caveat: SymbolicUtils' expansion uses `Int64` coefficients, so multinomial
-coefficients exceeding `2^63` silently wrap. Term counts and tree shapes stay
-correct, so the timing workload is representative, but expanded values are
-only exact below the overflow threshold.
+canonical symengine benchmark. SymbolicUtils' `expand` uses sparse polynomial
+arithmetic, and SymPy uses its own multinomial expansion. The coefficients
+for these four-variable degrees fit in `Int64`.
 
 ```julia
 pyexec("""
@@ -299,9 +294,20 @@ f
 `d/dx` of `expand((x^y + y^z + z^x)^50)` (1326 expanded terms). SymEngine calls
 its C++ `diff`; SymbolicUtils has no `diff`, so this uses
 `Symbolics.executediff`, which differentiates `BasicSymbolic` expressions
-directly; SymPy uses `expr.diff`.
+directly; SymPy uses `expr.diff`. The differentiation input is prepared outside
+the timing. Build the SymbolicUtils input with exact multinomial coefficients
+because some degree-50 coefficients exceed `typemax(Int64)`.
 
 ```julia
+function expanded_trinomial(a, b, c, n)
+    terms = [
+        binomial(big(n), i) * binomial(big(n - i), j) *
+            a^i * b^j * c^(n - i - j)
+            for i in 0:n for j in 0:(n - i)
+    ]
+    return sum(terms)
+end
+
 pyexec("""
 s3_expr = sympy.expand((x**y + y**z + z**x) ** 50)
 def sp_diff():
@@ -309,7 +315,7 @@ def sp_diff():
 """, PYNS)
 
 s3_se = SymEngine.expand((e_x^e_y + e_y^e_z + e_z^e_x)^50)
-s3_su = SU.expand((s_x^s_y + s_y^s_z + s_z^s_x)^50)
+s3_su = expanded_trinomial(s_x^s_y, s_y^s_z, s_z^s_x, 50)
 
 se_diff_t = tmin(@be SymEngine.diff($s3_se, $e_x))
 su_diff_t = tmin(@be Symbolics.executediff($(Symbolics.Differential(s_x)), $s3_su))
@@ -323,11 +329,12 @@ Markdown.parse(pretty_table(String, hcat(["d/dx expand((x^y+y^z+z^x)^50)"], se_d
 
 # Taylor series
 
-`series(sin(cos(1 + x)), x, 0, 15)` -- order-15 Taylor expansion about `x = 0`.
-SymEngine's `series` does repeated `diff` + `subs` internally; the
-SymbolicUtils version does the same with `executediff` + `substitute`
-(`su_series` in the setup block). SymPy's `expr.series` is a general series
-engine; `.removeO()` strips the `O(x^15)` term to leave the same polynomial.
+The Taylor polynomial of `sin(cos(1 + x))` about `x = 0` contains degrees 0
+through 14. SymEngine and the SymbolicUtils helper take the highest degree,
+while SymPy takes the order of the remainder, so `series(..., 15).removeO()`
+keeps the same degrees. Both Julia implementations differentiate and
+substitute repeatedly. SymbolicUtils folds the coefficients numerically,
+while SymEngine and SymPy retain symbolic coefficients.
 
 ```julia
 pyexec("""
@@ -339,12 +346,12 @@ def sp_series():
 ser_se = sin(cos(1 + e_x))
 ser_su = sin(cos(1 + s_x))
 
-se_series_t = tmin(@be SymEngine.series($ser_se, $e_x, 0, 15))
-su_series_t = tmin(@be su_series($ser_su, $s_x, 0, 15))
+se_series_t = tmin(@be SymEngine.series($ser_se, $e_x, 0, 14))
+su_series_t = tmin(@be su_series($ser_su, $s_x, 0, 14))
 sp_series_t = pytime(PYNS["sp_series"]())
 RESULTS["series(sin(cos(1+x)), 15 terms)"] = (se_series_t, su_series_t, sp_series_t)
 
-Markdown.parse(pretty_table(String, hcat(["series(sin(cos(1+x)), x=0, 15)"], se_series_t, su_series_t,
+Markdown.parse(pretty_table(String, hcat(["series(sin(cos(1+x)), degree 14)"], se_series_t, su_series_t,
                   sp_series_t);
     column_labels = ["benchmark", "SymEngine (s)", "SymbolicUtils (s)", "SymPy (s)"],
     backend = :markdown))

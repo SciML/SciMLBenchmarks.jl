@@ -27,14 +27,14 @@ import Test
 ## Optimization.jl
 
 ```julia
-function run_optimization(N::Int, automatic_differentiation)
+function beam_optimization_problem(N::Int, automatic_differentiation)
     h = 1 / N
     alpha = 350
     x_offset = N + 1
     u_offset = 2(N + 1)
     function objective_fn(x, p)
         return sum(
-            0.5 * h * (x[x_offset + i + 1]^2 + x[x_offset + i]^2) +
+            0.5 * h * (x[u_offset + i + 1]^2 + x[u_offset + i]^2) +
             0.5 * alpha * h * (cos(x[i + 1]) + cos(x[i])) for i in 1:N
         )
     end
@@ -49,7 +49,7 @@ function run_optimization(N::Int, automatic_differentiation)
         end
         return
     end
-    prob = Optimization.OptimizationProblem(
+    return Optimization.OptimizationProblem(
         Optimization.OptimizationFunction(
             objective_fn,
             automatic_differentiation;
@@ -62,6 +62,16 @@ function run_optimization(N::Int, automatic_differentiation)
         lcons = zeros(2 * N),
         ucons = zeros(2 * N)
     )
+end
+
+let prob = beam_optimization_problem(2, Optimization.AutoForwardDiff())
+    # Zero angles contribute 350. The two control intervals add 1.25 and 3.25.
+    x = vcat(zeros(6), [1.0, 2.0, 3.0])
+    Test.@test prob.f(x, prob.p) == 354.5
+end
+
+function run_optimization(N::Int, automatic_differentiation)
+    prob = beam_optimization_problem(N, automatic_differentiation)
     sol = Optimization.solve(prob, Ipopt.Optimizer(); print_level = 0)
     Test.@test ≈(sol.objective, 350.0; atol = 1e-6)
     Test.@test ≈(sol.u, zeros(3 * (N + 1)); atol = 1e-6)
