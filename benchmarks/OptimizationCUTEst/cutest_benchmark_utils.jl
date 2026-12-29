@@ -149,7 +149,7 @@ function discover_solvers(
     )
     nlp = CUTEstModel(ref_problem)
     try
-        prob = OptimizationNLPModels.OptimizationProblem(nlp)
+        prob = build_problem(nlp; report_start = print_summary)
         profile = LocalOptimization(
             coverage = coverage,
             include_derivative_free = include_derivative_free,
@@ -494,9 +494,26 @@ end
 rerun_worthwhile(first_retcode, first_solve_secs; maxtime = SOLVE_TIMEOUT_SECONDS) =
     first_retcode != "MaxTime" && first_solve_secs < maxtime
 
-function build_problem(nlp, solver_name)
-    if solver_class(solver_name) != "first-order (fixed budget)"
-        return OptimizationNLPModels.OptimizationProblem(nlp)
+function benchmark_start(meta; report = false)
+    if meta.ncon != 0 || !has_finite_bounds(meta)
+        return meta.x0
+    end
+    u0 = clamp.(meta.x0, meta.lvar, meta.uvar)
+    if report
+        changed = count(i -> u0[i] != meta.x0[i], eachindex(u0))
+        if changed > 0
+            raw_violation = bound_violation(meta.x0, meta.lvar, meta.uvar)
+            @info "Projected CUTEst box start" problem = meta.name raw_violation changed
+        end
+    end
+    return u0
+end
+
+function build_problem(nlp, solver_name = nothing; report_start = false)
+    u0 = benchmark_start(nlp.meta; report = report_start)
+    if solver_name === nothing || solver_class(solver_name) != "first-order (fixed budget)"
+        prob = OptimizationNLPModels.OptimizationProblem(nlp)
+        return u0 === nlp.meta.x0 ? prob : remake(prob; u0)
     end
 
     # OptimizationOptimisers evaluates the objective through `fg` (or a one-argument
@@ -504,7 +521,7 @@ function build_problem(nlp, solver_name)
     fg(G, x, p) = first(NLPModels.objgrad!(nlp, x, G))
     return OptimizationProblem(
         OptimizationNLPModels.OptimizationFunction(nlp; fg),
-        nlp.meta.x0,
+        u0,
     )
 end
 
@@ -628,7 +645,7 @@ function run_single_solve(problem_name, solver_name; maxtime = SOLVE_TIMEOUT_SEC
         # OptimizationBase warns on every Newton solve that no `SecondOrder` ADtype was
         # given, even though the NLPModels Hessian is supplied directly.
         logger = class == "Newton" ? ConsoleLogger(stderr, Logging.Error) : current_logger()
-        prob = build_problem(nlp, solver_name)
+        prob = build_problem(nlp, solver_name; report_start = true)
         Base.cumulative_compile_timing(true)
         compile_before = Base.cumulative_compile_time_ns()
         solve_started = time_ns()
