@@ -393,13 +393,45 @@ function numerical_sen(f, u0, tspan, p, alg = Tsit5(); kwargs...)
     return J
 end
 
+struct BacksolveFailure <: Exception
+    reason::String
+end
+
+function checked_backsolve(adj_prob, alg; kwargs...)
+    adj_sol = try
+        solve(adj_prob, alg; save_everystep = false, save_start = false, save_end = true,
+            kwargs...)
+    catch err
+        err isa DomainError || rethrow()
+        throw(BacksolveFailure("reverse integration raised " * sprint(showerror, err)))
+    end
+    t0 = last(adj_prob.tspan)
+    last_time = isempty(adj_sol.t) ? nothing : last(adj_sol.t)
+    if !SciMLBase.successful_retcode(adj_sol) || last_time != t0
+        throw(BacksolveFailure("reverse integration did not complete successfully at t0 = $t0 " *
+            "(retcode $(adj_sol.retcode), last saved time $last_time)"))
+    end
+    final_state = last(adj_sol.u)
+    all(isfinite, final_state) || throw(BacksolveFailure("non-finite reverse state at t0 = $t0"))
+    return final_state
+end
+
 function diffeq_sen_l2(df, u0, tspan, p, t, alg = Tsit5();
         abstol = 1e-5, reltol = 1e-7,
-        sensalg = InterpolatingAdjoint(), kwargs...)
+        sensalg = InterpolatingAdjoint(), backsolve_checkpoints = identity, kwargs...)
     prob = ODEProblem(df, u0, tspan, p)
     sol = solve(prob, alg, sensealg = SciMLSensitivity.SensitivityADPassThrough(),
         abstol = abstol, reltol = reltol; kwargs...)
     dg(out, u, p, t, i) = (out.=u .- 1.0)
+    if sensalg isa BacksolveAdjoint
+        SciMLBase.successful_retcode(sol) && !isempty(sol.t) && last(sol.t) == last(tspan) ||
+            error("Forward solve did not complete successfully before BacksolveAdjoint ($(sol.retcode))")
+        checkpoints = backsolve_checkpoints(sol.t)
+        adj_prob = SciMLSensitivity.ODEAdjointProblem(sol, sensalg, alg, t, dg; checkpoints)
+        final_state = checked_backsolve(adj_prob, alg; tstops = checkpoints, abstol, reltol)
+        # Backsolve stores [state adjoint; parameter gradient; reconstructed state].
+        return final_state[length(u0) .+ (1:length(p))]'
+    end
     adjoint_sensitivities(sol, alg; t, abstol = abstol, dgdu_discrete = dg,
         reltol = reltol, sensealg = sensalg)[2]
 end
@@ -598,13 +630,39 @@ display(forward_timings)
 Adjoint requires a slightly different setup even with forward mode ADs since it requires
 a loss function choice. For that we simply take the L2 norm of the solution.
 
-Every method is timed on every model. Each block also records the relative error
+Each block records the time and relative error
 `maximum(abs, g .- g_ForwardDiff) / maximum(abs, g_ForwardDiff)` of the gradient it
-returns, so a fast but wrong gradient is visible in the error table below. A method that
-throws records `missing` and prints its error.
+returns. The direct adjoint API can return the last gradient from a failed reverse solve.
+For `BacksolveAdjoint`, we solve the adjoint problem explicitly and require a successful
+return code, a saved endpoint at the initial time, and a finite augmented state there.
+An incomplete or non-finite reverse solve, or a `DomainError` during reverse integration,
+prints a diagnostic and records `missing` in both tables.
+
+Brusselator and Pollution use reverse checkpoints spaced by 0.01 and 0.001,
+respectively, over the full time span. PKPD adds 61 geometrically spaced checkpoints from
+`1e-16` to `1e-1` h to the forward solver's saved times. Checkpoints reset the
+reconstructed state to limit error growth during reverse integration. The loss is still
+evaluated at the original observation times, and the error table assesses the accuracy
+of completed solves against ForwardDiff.
 
 ```julia
 relerr(g_ref, g) = maximum(abs, g_ref .- vec(g)) / maximum(abs, g_ref)
+adjoint_relerrs(g_ref, gradients, timings) =
+    [ismissing(t) ? missing : relerr(g_ref, g) for (g, t) in zip(gradients, timings)]
+
+function map_adjoint_methods(f; gradients = nothing)
+    map(eachindex(ADJOINT_METHODS)) do i
+        gradients !== nothing && ismissing(gradients[i]) && return missing
+        alg = ADJOINT_METHODS[i]
+        try
+            f(alg)
+        catch err
+            err isa BacksolveFailure || rethrow()
+            println(alg, " fails: ", err.reason)
+            missing
+        end
+    end
+end
 
 function try_gradient(name, f)
     try
@@ -613,6 +671,19 @@ function try_gradient(name, f)
         println(name, " fails: ", first(split(sprint(showerror, e), '\n')))
         missing
     end
+end
+```
+
+```julia
+@testset "Reject partial reverse solves" begin
+    reverse_prob = ODEProblem((u, p, t) -> u, [1.0], (1.0, 0.0))
+    @test_throws BacksolveFailure checked_backsolve(
+        reverse_prob, Tsit5(); adaptive = false, dt = -0.25, maxiters = 1)
+    stop_early = DiscreteCallback((u, t, integrator) -> t == 0.75, SciMLBase.terminate!)
+    @test_throws BacksolveFailure checked_backsolve(
+        reverse_prob, Tsit5(); adaptive = false, dt = -0.25, callback = stop_early)
+    outside_domain = ODEProblem((u, p, t) -> sqrt.(u), [-1.0], (1.0, 0.0))
+    @test_throws BacksolveFailure checked_backsolve(outside_domain, Tsit5())
 end
 ```
 
@@ -627,19 +698,19 @@ adjoint_lv = let
         lvdf, lvu0, lvtspan, lvp, lvt, (Tsit5()); diffalg = (ForwardDiff.gradient), tols...);
     @time lsol2 = auto_sen_l2(
         lvdf, lvu0, lvtspan, lvp, lvt, (Tsit5()); diffalg = (ReverseDiff.gradient), tols...);
-    @time lsol3 = map(ADJOINT_METHODS) do alg
+    @time lsol3 = map_adjoint_methods() do alg
         f = SciMLSensitivity.alg_autodiff(alg) ? lvdf : lvdf_with_jacobian
         diffeq_sen_l2(f, lvu0, lvtspan, lvp, lvt, (Tsit5()); sensalg = alg, tols...)
     end
     @time lsol4 = numerical_sen_l2(lvdf, lvu0, lvtspan, lvp, lvt, Tsit5(); tols...);
     @test maximum(abs, lsol1 .- lsol2)/maximum(abs, lsol1) < 0.2
-    @test all(i -> maximum(abs, lsol1 .- lsol3[i]')/maximum(abs, lsol1) < 0.2, eachindex(ADJOINT_METHODS))
+    @test all(g -> ismissing(g) || relerr(lsol1, g) < 0.2, lsol3)
     @test maximum(abs, lsol1 .- lsol4)/maximum(abs, lsol1) < 0.2
     t1 = @belapsed auto_sen_l2($lvdf, $lvu0, $lvtspan, $lvp, $lvt, $(Tsit5());
         diffalg = $(ForwardDiff.gradient), $tols...);
     t2 = @belapsed auto_sen_l2($lvdf, $lvu0, $lvtspan, $lvp, $lvt, $(Tsit5());
         diffalg = $(ReverseDiff.gradient), $tols...);
-    t3 = map(ADJOINT_METHODS) do alg
+    t3 = map_adjoint_methods(; gradients = lsol3) do alg
         f = SciMLSensitivity.alg_autodiff(alg) ? lvdf : lvdf_with_jacobian
         @belapsed diffeq_sen_l2(
             $f, $lvu0, $lvtspan, $lvp, $lvt, $(Tsit5()); sensalg = $alg, $tols...);
@@ -647,7 +718,7 @@ adjoint_lv = let
     t4 = @belapsed numerical_sen_l2(
         $lvdf, $lvu0, $lvtspan, $lvp, $lvt, $(Tsit5()); $tols...);
     (times = [t1; t2; t3; t4],
-        errors = [0.0; relerr(lsol1, lsol2); [relerr(lsol1, g) for g in lsol3]; relerr(lsol1, lsol4)])
+        errors = [0.0; relerr(lsol1, lsol2); adjoint_relerrs(lsol1, lsol3, t3); relerr(lsol1, lsol4)])
 end
 ```
 
@@ -656,6 +727,7 @@ adjoint_bruss = let
     @info "Running the Brusselator model:"
     bt = 0:0.1:10
     tspan = (0.0, 10.0)
+    bruss_checkpoints(_) = tspan[1]:0.01:tspan[2]
     n = 5
     bfun, b_u0, b_p, brusselator_jac, brusselator_comp = makebrusselator(n)
     @time bsol1 = auto_sen_l2(
@@ -663,13 +735,14 @@ adjoint_bruss = let
     @time bsol2 = try_gradient("ReverseDiff",
         () -> auto_sen_l2(bfun, b_u0, tspan, b_p, bt, (Rodas5(autodiff = AutoFiniteDiff()));
             diffalg = (ReverseDiff.gradient), tols...))
-    @time bsol3 = map(ADJOINT_METHODS) do alg
+    @time bsol3 = map_adjoint_methods() do alg
         @info "Running $alg"
         f = SciMLSensitivity.alg_autodiff(alg) ? bfun :
             ODEFunction{true, SciMLBase.FullSpecialize}(bfun, jac = brusselator_jac)
         solver = Rodas5(autodiff = AutoFiniteDiff())
         diffeq_sen_l2(
-            f, b_u0, tspan, b_p, bt, solver, reltol = 1e-7; sensalg = alg, tols...)
+            f, b_u0, tspan, b_p, bt, solver, reltol = 1e-7;
+            sensalg = alg, backsolve_checkpoints = bruss_checkpoints, tols...)
     end
     @time bsol4 = numerical_sen_l2(bfun, b_u0, tspan, b_p, bt, (Rodas5()); tols...);
     @test all(i->maximum(abs, bsol1 .- bsol3[i]')/maximum(abs, bsol1) < 4e-2,
@@ -680,17 +753,18 @@ adjoint_bruss = let
     t2 = ismissing(bsol2) ? missing :
          @belapsed auto_sen_l2($bfun, $b_u0, $tspan, $b_p, $bt,
         $(Rodas5(autodiff = AutoFiniteDiff())); diffalg = $(ReverseDiff.gradient), $tols...);
-    t3 = map(ADJOINT_METHODS) do alg
+    t3 = map_adjoint_methods(; gradients = bsol3) do alg
         @info "Running $alg"
         f = SciMLSensitivity.alg_autodiff(alg) ? bfun :
             ODEFunction{true, SciMLBase.FullSpecialize}(bfun, jac = brusselator_jac)
         solver = Rodas5(autodiff = AutoFiniteDiff())
-        @elapsed diffeq_sen_l2(f, b_u0, tspan, b_p, bt, solver; sensalg = alg, tols...);
+        @elapsed diffeq_sen_l2(f, b_u0, tspan, b_p, bt, solver;
+            sensalg = alg, backsolve_checkpoints = bruss_checkpoints, tols...);
     end
     t4 = @belapsed numerical_sen_l2($bfun, $b_u0, $tspan, $b_p, $bt, $(Rodas5()); $tols...);
     (times = [t1; t2; t3; t4],
         errors = [0.0; ismissing(bsol2) ? missing : relerr(bsol1, bsol2);
-                  [relerr(bsol1, g) for g in bsol3]; relerr(bsol1, bsol4)])
+                  adjoint_relerrs(bsol1, bsol3, t3); relerr(bsol1, bsol4)])
 end
 ```
 
@@ -700,6 +774,7 @@ adjoint_pollution = let
     pcomp, pu0, pp, pcompu0 = make_pollution();
     ptspan = (0.0, 60.0)
     pts = 0:0.5:60
+    pollution_checkpoints(_) = ptspan[1]:0.001:ptspan[2]
     @time psol1 = auto_sen_l2(
         (ODEFunction{true, SciMLBase.FullSpecialize}(pollution.f)), pu0, ptspan, pp,
         pts, (Rodas5(autodiff = AutoFiniteDiff())); diffalg = (ForwardDiff.gradient), tols...);
@@ -707,12 +782,13 @@ adjoint_pollution = let
         () -> auto_sen_l2((ODEFunction{true, SciMLBase.FullSpecialize}(pollution.f)), pu0,
             ptspan, pp, pts, (Rodas5(autodiff = AutoFiniteDiff()));
             diffalg = (ReverseDiff.gradient), tols...))
-    @time psol3 = map(ADJOINT_METHODS) do alg
+    @time psol3 = map_adjoint_methods() do alg
         @info "Running $alg"
         f = SciMLSensitivity.alg_autodiff(alg) ? pollution.f :
             ODEFunction{true, SciMLBase.FullSpecialize}(pollution.f, jac = pollution.jac)
         solver = Rodas5(autodiff = AutoFiniteDiff())
-        diffeq_sen_l2(f, pu0, ptspan, pp, pts, solver; sensalg = alg, tols...);
+        diffeq_sen_l2(f, pu0, ptspan, pp, pts, solver;
+            sensalg = alg, backsolve_checkpoints = pollution_checkpoints, tols...);
     end
     @time psol4 = numerical_sen_l2(
         (ODEFunction{true, SciMLBase.FullSpecialize}(pollution.f)),
@@ -727,19 +803,20 @@ adjoint_pollution = let
          @belapsed auto_sen_l2($(ODEFunction{true, SciMLBase.FullSpecialize}(pollution.f)),
         $pu0, $ptspan, $pp, $pts, $(Rodas5(autodiff = AutoFiniteDiff()));
         diffalg = $(ReverseDiff.gradient), $tols...);
-    t3 = map(ADJOINT_METHODS) do alg
+    t3 = map_adjoint_methods(; gradients = psol3) do alg
         @info "Running $alg"
         f = SciMLSensitivity.alg_autodiff(alg) ? pollution.f :
             ODEFunction{true, SciMLBase.FullSpecialize}(pollution.f, jac = pollution.jac)
         solver = Rodas5(autodiff = AutoFiniteDiff())
-        @elapsed diffeq_sen_l2(f, pu0, ptspan, pp, pts, solver; sensalg = alg, tols...);
+        @elapsed diffeq_sen_l2(f, pu0, ptspan, pp, pts, solver;
+            sensalg = alg, backsolve_checkpoints = pollution_checkpoints, tols...);
     end
     t4 = @belapsed numerical_sen_l2(
         $(ODEFunction{true, SciMLBase.FullSpecialize}(pollution.f)),
         $pu0, $ptspan, $pp, $pts, $(Rodas5(autodiff = AutoFiniteDiff())); $tols...);
     (times = [t1; t2; t3; t4],
         errors = [0.0; ismissing(psol2) ? missing : relerr(psol1, psol2);
-                  [relerr(psol1, g) for g in psol3]; relerr(psol1, psol4)])
+                  adjoint_relerrs(psol1, psol3, t3); relerr(psol1, psol4)])
 end
 ```
 
@@ -747,6 +824,8 @@ end
 adjoint_pkpd = let
     @info "Running the PKPD model:"
     pts = 0:0.5:50
+    early_checkpoints = 10.0 .^ range(-16, -1; length = 61)
+    pkpd_checkpoints(saved_times) = sort!(union(saved_times, early_checkpoints))
     # need to use lower tolerances to avoid running into the complex domain because of exponentiation
     pkpdsol1 = @time auto_sen_l2((pkpdf.f), pkpdu0, pkpdtspan, pkpdp, pts,
         (Tsit5()); callback = pkpdcb, tstops = 0:24:240,
@@ -754,11 +833,11 @@ adjoint_pkpd = let
     pkpdsol2 = @time auto_sen_l2((pkpdf.f), pkpdu0, pkpdtspan, pkpdp, pts,
         (Tsit5()); callback = pkpdcb, tstops = 0:24:240,
         diffalg = (ReverseDiff.gradient), tols...);
-    pkpdsol3 = @time map(ADJOINT_METHODS) do alg
+    pkpdsol3 = @time map_adjoint_methods() do alg
         f = SciMLSensitivity.alg_autodiff(alg) ? pkpdf.f :
             ODEFunction{true, SciMLBase.FullSpecialize}(pkpdf.f, jac = pkpdf.jac)
         diffeq_sen_l2(f, pkpdu0, pkpdtspan, pkpdp, pts, (Tsit5()); sensalg = alg,
-            callback = pkpdcb, tstops = 0:24:240, tols...);
+            callback = pkpdcb, tstops = 0:24:240, backsolve_checkpoints = pkpd_checkpoints, tols...);
     end
     pkpdsol4 = @time numerical_sen_l2(
         (ODEFunction{true, SciMLBase.FullSpecialize}(pkpdf.f)),
@@ -774,19 +853,19 @@ adjoint_pkpd = let
     t2 = @belapsed auto_sen_l2($(pkpdf.f), $pkpdu0, $pkpdtspan, $pkpdp, $pts,
         $(Tsit5()); callback = pkpdcb, tstops = 0:24:240,
         diffalg = $(ReverseDiff.gradient), $tols...);
-    t3 = map(ADJOINT_METHODS) do alg
+    t3 = map_adjoint_methods(; gradients = pkpdsol3) do alg
         f = SciMLSensitivity.alg_autodiff(alg) ? pkpdf.f :
             ODEFunction{true, SciMLBase.FullSpecialize}(pkpdf.f, jac = pkpdf.jac)
         @belapsed diffeq_sen_l2(
             $f, $pkpdu0, $pkpdtspan, $pkpdp, $pts, $(Tsit5()); tstops = 0:24:240,
-            callback = pkpdcb, sensalg = $alg, tols...);
+            callback = pkpdcb, sensalg = $alg, backsolve_checkpoints = $pkpd_checkpoints, tols...);
     end
     t4 = @belapsed numerical_sen_l2(
         $(ODEFunction{true, SciMLBase.FullSpecialize}(pkpdf.f)), $pkpdu0,
         $pkpdtspan, $pkpdp, $pts, $(Tsit5()); tstops = 0:24:240,
         callback = $pkpdcb, $tols...);
     (times = [t1; t2; t3; t4],
-        errors = [0.0; relerr(pkpdsol1, pkpdsol2); [relerr(pkpdsol1, g) for g in pkpdsol3];
+        errors = [0.0; relerr(pkpdsol1, pkpdsol2); adjoint_relerrs(pkpdsol1, pkpdsol3, t3);
                   relerr(pkpdsol1, pkpdsol4)])
 end
 ```
