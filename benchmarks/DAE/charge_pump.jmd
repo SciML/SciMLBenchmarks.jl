@@ -413,13 +413,16 @@ function pump_phase_state(v, slope, inversion)
     return u, du
 end
 
-phase_ends = [
-    cycle * DELTAT_PULSE + stop
-    for cycle in 0:9 for stop in
-        (T1_PULSE, T1_PULSE + VT0 / 2e9, T2_PULSE, T3_PULSE,
-         DELTAT_PULSE - VT0 / 2e9, DELTAT_PULSE)
+# Index the same 0.05 ns grid used for plotting so the nominal corners
+# have exactly the same floating-point times in the reference.
+samples_per_ns = 20
+samples_per_period = round(Int, last(PUMP_PHASE_NS) * samples_per_ns)
+nominal_grid = range(tspan..., length = 10 * samples_per_period + 1)
+phase_end_indices = [
+    1 + cycle * samples_per_period + round(Int, stop * samples_per_ns)
+        for cycle in 0:9 for stop in PUMP_PHASE_NS[2:end]
 ]
-phase_ends[end] = tspan[2]
+phase_ends = nominal_grid[phase_end_indices]
 
 function exact_u(t)
     i = searchsortedfirst(phase_ends, t)
@@ -436,7 +439,7 @@ end
 exact_interp(ts::AbstractVector) = DiffEqArray([exact_u(ti) for ti in ts], ts)
 exact_interp(ti::Number) = exact_u(ti)
 
-t_grid = sort(unique([collect(range(tspan..., length = 24001)); disc_times]))
+t_grid = sort(unique([nominal_grid; disc_times]))
 exact_ref = TestSolution(t_grid, [exact_u(ti) for ti in t_grid], exact_interp)
 
 probs = [daeprob]
@@ -454,7 +457,8 @@ y_1^{\mathrm{ref}} = 0.126280 \times 10^{-12},\quad y_2 \!=\! \cdots \!=\! y_8 =
 
 At $t_{end}$ the transistor is in depletion with $U_2 = U_3 = 0$, so the exact current has the
 closed form $I = C_{ox}\gamma\,|V'_{in}| / \left(2\sqrt{\gamma^2/4 - V_{fb}}\right)$. The
-finite-difference check confirms that the current in `exact_u` is $-dY_{T1}/dt$. IDA at
+finite-difference check compares the current in `exact_u` with $-dY_{T1}/dt$
+inside the ramps and from the incoming side at all nominal phase ends. IDA at
 $5 \times 10^{-4}$ is compared against the exact solution at its saved times.
 
 ```julia
@@ -475,6 +479,15 @@ for ti in [55e-9, 115e-9, 1.2e-6]
     fd = -(exact_u(ti)[1] - exact_u(ti - 1e-15)[1]) / 1e-15
     println("  t = $ti: I = $(exact_u(ti)[9]),  finite difference = $fd")
 end
+
+corner_step = 1.0e-15
+corner_current_error = maximum(nominal_grid[phase_end_indices]) do ti
+    u = exact_ref.u[searchsortedfirst(t_grid, ti)]
+    incoming_current = (exact_u(ti - corner_step)[1] - u[1]) / corner_step
+    return abs(u[9] - incoming_current)
+end
+println("Maximum incoming current finite-difference error at phase ends [A] = ", corner_current_error)
+@assert corner_current_error < 1.0e-8
 
 ida_sol = solve(daeprob, IDA(), abstol = 5e-4, reltol = 5e-4,
                 dt = 1e-15, tstops = disc_times, maxiters = Int(1e7))
