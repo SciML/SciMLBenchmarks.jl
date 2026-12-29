@@ -3,7 +3,7 @@ title: Two-Bit Adding Unit DAE Work-Precision Diagrams
 author: Singh Harsh Rahulkumar
 ---
 
-This is a benchmark of the Two-Bit Adding Unit, an index-1 DAE of dimension 350
+This is a benchmark of the Two-Bit Adding Unit, a 350-variable DAE
 from the IVP Test Set (Bär & Söhnlein 1998, `tba.f`).
 
 The system models a CMOS digital circuit that computes the sum of two 2-bit
@@ -31,9 +31,11 @@ The charge-driven formulation gives
 
 where $f$ contains the static currents (resistive + MOSFET drain/source/bulk)
 and $g$ is the nonlinear charge function. The Jacobian $\partial g/\partial V$
-corresponds to the nodal capacitance matrix augmented by voltage-dependent
-bulk capacitances. In the operating regime of the circuit, this matrix
-remains nonsingular, ensuring index-1 structure.
+is the nodal capacitance matrix, including voltage-dependent bulk
+capacitances. The configured circuit has zero internal load capacitance.
+The charge Jacobian is rank deficient at the supplied initial state, so
+the full set of charge equations does not determine the initial voltages
+independently.
 
 **Physically relevant outputs (3 signals):**
 - $V_{49}$  = $S_0$ (sum bit 0)
@@ -47,8 +49,9 @@ at $t = 0, 5, 10, \ldots, 320$.
 Reference: Bär, M. and Söhnlein, K.: Test Set for IVP Solvers,
 http://www.dm.uniba.it/~testset/
 
-The repeated 350×350 factorizations use eight MKL threads, representative of a
-typical workstation without creating a 128-thread team. Julia threads remain available.
+The setup requests eight threads for MKL through `MKL_NUM_THREADS`. The first
+cell reports Julia's configured BLAS libraries and thread count after loading
+the solvers. Individual solvers may use separate linear algebra libraries.
 
 ```julia
 ENV["MKL_NUM_THREADS"] = "8"
@@ -56,6 +59,9 @@ using OrdinaryDiffEq, DiffEqDevTools, Sundials, ModelingToolkit, Plots
 using OrdinaryDiffEqBDF, OrdinaryDiffEqFIRK, OrdinaryDiffEqRosenbrock
 using DASSL, DASKR
 using LinearAlgebra, SparseArrays
+
+println("Julia BLAS libraries = ", BLAS.get_config())
+println("Julia BLAS threads = ", BLAS.get_num_threads())
 ```
 
 ## Physical Constants and MOS Parameters
@@ -191,7 +197,8 @@ function pulse(X, LOW, HIGH, DELAY, T1, T2, T3, PERIOD)
         return VIN, -(HIGH - LOW) / T3
     elseif TIME > DELAY + T1
         return HIGH, 0.0
-    elseif TIME > DELAY
+    elseif TIME > DELAY || (iszero(X) && iszero(DELAY))
+        # At t = 0, use the right-hand slope for a pulse that starts immediately.
         VIN = ((HIGH - LOW) / T1) * (TIME - DELAY) + LOW
         return VIN, (HIGH - LOW) / T1
     else
@@ -799,8 +806,8 @@ end
 
 du0 = zeros(350)
 tba_rhs!(du0, y0, nothing, 0.0)
-# For consistent ICs: du0[176:350] should be zero (algebraic)
-# and du0[1:175] = f(0, V0)
+# Charge rates use f(0+, V0). The residual does not constrain the supplied
+# algebraic derivatives, which are initialized to zero here.
 du0_dae = copy(du0)
 du0_dae[176:350] .= 0.0
 
