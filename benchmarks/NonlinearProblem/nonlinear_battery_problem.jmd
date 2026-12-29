@@ -430,6 +430,84 @@ by `abstol` and still returns `Failure`
 backtracking line-search and trust-region configurations exhaust PETSc's function-evaluation
 limit at residual norms of about 280 and 200, much like the native line-search variants.
 
+## Moré row-scaling control
+
+These solves use the same starting point, Moré step, radius update, differentiation backend,
+and tolerances as the raw `TrustRegion` benchmark. Each row weight is the inverse of the
+largest absolute entry in that row of the initial Jacobian, with unit weight for a zero row.
+The weights stay fixed throughout the solve. The guarded variant takes steps on the scaled
+equations and checks convergence in the original equations by undoing the weights in the
+termination norm. The table shows both residual infinity norms and the infinity-norm error
+against an independent Newton solve of the original equations in 256-bit arithmetic.
+
+```julia
+import ForwardDiff
+using NonlinearSolveBase: AbsNormSafeBestTerminationMode
+using Test: @test, @testset
+
+function dfn_scaled_residual!(out, u, weights)
+    f!(out, u)
+    for i in eachindex(out, weights)
+        out[i] *= weights[i]
+    end
+    return nothing
+end
+
+dfn_scaling_results = let
+    raw = testcase.prob
+    residual = similar(raw.u0)
+    jacobian = ForwardDiff.jacobian(f!, residual, raw.u0)
+    row_maxima = vec(maximum(abs, jacobian; dims = 2))
+    weights = [iszero(row_max) ? one(row_max) : inv(row_max) for row_max in row_maxima]
+    scaled = NonlinearProblem(dfn_scaled_residual!, raw.u0, weights)
+    guard = AbsNormSafeBestTerminationMode(r -> norm(r ./ weights, Inf); max_stalled_steps = 32)
+    alg = only(solver.solver[:alg] for solver in solvers_all if solver.name == "Trust Region")
+
+    reference = setprecision(BigFloat, 256) do
+        tol = BigFloat("1e-30")
+        prob = NonlinearProblem(f!, BigFloat.(testcase.true_sol))
+        sol = solve(prob, NewtonRaphson(; autodiff = AutoForwardDiff(),
+            linsolve = LinearSolve.GenericLUFactorization()); abstol = tol, reltol = tol)
+        r = similar(sol.u)
+        f!(r, sol.u)
+        @assert SciMLBase.successful_retcode(sol) && norm(r, Inf) <= tol "DFN Newton reference failed"
+        sol.u
+    end
+
+    cases = (("Raw", raw, nothing), ("Scaled", scaled, nothing), ("Scaled with guard", scaled, guard))
+    [
+        begin
+            sol = solve(prob, alg; abstol, reltol, maxiters = 10000, termination_condition = mode)
+            f!(residual, sol.u)
+            (; case_name, abstol, reltol, retcode = sol.retcode,
+                original_residual = norm(residual, Inf), scaled_residual = norm(weights .* residual, Inf),
+                solution_error = Float64(norm(sol.u .- reference, Inf)))
+        end
+        for (abstol, reltol) in zip(abstols, reltols) for (case_name, prob, mode) in cases
+    ]
+end;
+
+@testset "DFN guarded row scaling" begin
+    for row in dfn_scaling_results
+        row.case_name == "Scaled with guard" || continue
+        @test SciMLBase.successful_retcode(row.retcode)
+        @test row.original_residual <= row.abstol
+        @test row.scaled_residual <= row.abstol
+        @test row.solution_error <= row.abstol
+    end
+end
+```
+
+```julia; wrap = false; results = "md2html"
+io = IOBuffer()
+println(io, "```@raw html")
+pretty_table(io, dfn_scaling_results; backend = :html,
+    column_labels = ["Equations and termination", "Absolute tolerance", "Relative tolerance",
+        "Return code", "Original residual", "Scaled residual", "Solution error"])
+println(io, "```")
+Docs.Text(String(take!(io)))
+```
+
 ```julia, echo = false
 using SciMLBenchmarks
 SciMLBenchmarks.bench_footer(WEAVE_ARGS[:folder], WEAVE_ARGS[:file])
