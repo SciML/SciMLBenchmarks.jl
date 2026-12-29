@@ -32,8 +32,9 @@ gr()
 
 ## Problem Definition
 
-All solves cap the step size at the shortest delay, so delayed evaluations use
-already computed history and avoid fixed-point iteration within a step.
+All solves cap the step size at 0.02 days or the shortest delay, whichever is
+smaller. This limits the step through the rapid immune-response transient and
+keeps delayed evaluations in previously computed history.
 
 ```julia
 function f_hepatitis!(du, u, h, p, t)
@@ -105,7 +106,7 @@ end
 
 lags = unique(α[41:45])
 prob = DDEProblem(f_hepatitis!, h_hepatitis, (0.0, 130.0), α;
-    constant_lags = lags, dt = 1e-6, dtmax = minimum(lags))
+    constant_lags = lags, dt = 1e-6, dtmax = min(0.02, minimum(lags)))
 ```
 
 ## Reference Solution
@@ -132,7 +133,8 @@ solvers with `MethodOfSteps`.
 Several populations start below $10^{-17}$. Scaling the absolute tolerance by
 $10^{-17}$ times the relative tolerance keeps the absolute error allowance small
 on that population scale. A floor of $10^{-23}$ sets a minimum absolute tolerance
-for near-zero components.
+for near-zero components. The shared step budget allows stability-limited
+methods to take small steps through the late stiff transient.
 
 ```julia
 reltols = 1.0 ./ 10.0 .^ (1:8)
@@ -145,7 +147,7 @@ profile = StiffDDE(
     abstols = abstols,
     reltols = reltols,
     numruns = 10,
-    maxiters = Int(1e5),
+    maxiters = 5_000_000,
     timeout = 60.0,
 )
 report = autobenchmark(
