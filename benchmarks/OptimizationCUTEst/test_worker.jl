@@ -49,6 +49,26 @@ try
             @test all(n -> solver_spec(n).provider != :prima, names)
         end
 
+        @testset "Shared starts for box-constrained problems" begin
+            for name in ("GENROSEB", "MINSURF", "HATFLDB", "HS21")
+                nlp = CUTEstModel(name)
+                try
+                    meta = nlp.meta
+                    raw = copy(meta.x0)
+                    projected = clamp.(raw, meta.lvar, meta.uvar)
+                    expected = name in ("GENROSEB", "MINSURF") ? projected : raw
+                    if name in ("GENROSEB", "MINSURF", "HS21")
+                        @test raw != projected
+                    end
+                    @test build_problem(nlp, "LBFGS").u0 == expected
+                    @test build_problem(nlp, "Ipopt").u0 == expected
+                    @test meta.x0 == raw
+                finally
+                    finalize(nlp)
+                end
+            end
+        end
+
         @testset "Worker startup from a document module" begin
             worker = ensure_benchmark_worker()
             @test worker > 1
