@@ -364,6 +364,57 @@ for (name, alg) in [("IDA", IDA()), ("DASSL", DASSL.dassl()), ("DASKR", DASKR.da
 end
 ```
 
+### DASSL on the index-1 residual form
+
+Differentiate the position constraints twice and use the equations of motion
+to substitute for the accelerations. The multiplier block is then
+$GG^T/k$, where $G = \partial\phi/\partial p$. Add $2\omega\dot\phi +
+\omega^2\phi$ to the acceleration constraints to damp numerical drift in
+the original position and velocity constraints. The continuous solution
+satisfies all three constraint levels from the given initial data.
+
+```julia
+function caraxis_index1!(res, du, u, p, t)
+    caraxis_rescaled!(res, u, p, t)
+    xl, yl, xr, yr, vl, wl, vr, wr = u
+    yb = r_ca * sin(omega_ca * t)
+    xb = sqrt(L_ca^2 - yb^2)
+    dyb = r_ca * omega_ca * cos(omega_ca * t)
+    dxb = -yb * dyb / xb
+    ddyb = -omega_ca^2 * yb
+    ddxb = -(dyb^2 + yb * ddyb + dxb^2) / xb
+    dx, dy = xl - xr, yl - yr
+    dv, dw = vl - vr, wl - wr
+    dphi1 = xb * vl + yb * wl + dxb * xl + dyb * yl
+    dphi2 = 2 * (dx * dv + dy * dw)
+    ddphi1 = xb * res[5] + yb * res[6] + 2 * (dxb * vl + dyb * wl) + ddxb * xl + ddyb * yl
+    ddphi2 = 2 * (dx * (res[5] - res[7]) + dy * (res[6] - res[8]) + dv^2 + dw^2)
+    res[9] = ddphi1 + 2 * omega_ca * dphi1 + omega_ca^2 * res[9]
+    res[10] = ddphi2 + 2 * omega_ca * dphi2 + omega_ca^2 * res[10]
+    for i in 1:8
+        res[i] = du[i] - res[i]
+    end
+    return nothing
+end
+
+index1prob = DAEProblem(caraxis_index1!, du0_dae, u0_mm, tspan;
+    differential_vars = diff_vars)
+dassl_index1 = solve(index1prob, DASSL.dassl(); reltol = 1e-5, abstol = 1e-5)
+println("DASSL index-1 retcode: ", dassl_index1.retcode)
+println("DASSL index-1 final time: ", dassl_index1.t[end])
+@assert OrdinaryDiffEq.successful_retcode(dassl_index1) && dassl_index1.t[end] == last(tspan)
+println("DASSL index-1 max relative position error at t = 3: ",
+    relerr(dassl_index1.u[end][1:4]))
+function position_defects(u, t)
+    yb = r_ca * sin(omega_ca * t)
+    xb = sqrt(L_ca^2 - yb^2)
+    return abs(xb * u[1] + yb * u[2]), abs((u[1] - u[3])^2 + (u[2] - u[4])^2 - L_ca^2)
+end
+defects = map(position_defects, dassl_index1.u, dassl_index1.t)
+println("DASSL index-1 maximum position constraint residuals at saved times: ",
+    (maximum(first, defects), maximum(last, defects)))
+```
+
 ---
 
 ## Algebraic Constraint Satisfaction
