@@ -81,28 +81,23 @@ function burgers(strategy, minimizer)
 
     dim = length(domains)
 
-    losses = []
-    error = []
-    times = []
-
-    cb = function (p, l)
-        timeCounter = 0.0
-        deltaT_s = time_ns() # Start a clock when the callback begins
-
-        ctime = time_ns() - startTime - timeCounter # Time for the time benchmark plot
-        append!(times, ctime / 10^9) # Conversion nanosec to seconds
-        append!(losses, l)
-        append!(error, l)
-
-        timeCounter = timeCounter + time_ns() - deltaT_s # Sum all delays due to the callback functions
-
-        return false
-    end
-
     @named pde_system = PDESystem(eq, bcs, domains, indvars, depvars)
     prob = to_gpu(discretize(pde_system, discretization; adtype = AutoZygote()))
 
-    startTime = time_ns() # Fix initial time (t=0) before starting the training
+    losses = []
+    error = []
+    times = Float64[]
+    callback_ns = Ref(UInt64(0))
+    start_ns = time_ns()
+
+    cb = function (_, l)
+        sample_ns = time_ns()
+        push!(times, (sample_ns - start_ns - callback_ns[]) / 1e9)
+        append!(losses, l)
+        append!(error, l)
+        callback_ns[] += time_ns() - sample_ns
+        return false
+    end
 
     if minimizer == "both"
         res = Optimization.solve(prob, ADAM(); callback = cb, maxiters = 5)
@@ -169,6 +164,9 @@ end
 ```
 
 ## Results
+
+Elapsed time covers optimizer setup and all work up to each loss sample, excluding
+time spent recording samples in the callback.
 
 ```julia
 #PLOT ERROR VS ITER: to compare between minimizers, keeping the same strategy (easily adjustable to compare between strategies)
