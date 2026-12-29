@@ -73,7 +73,7 @@ end
 function run_optimization(N::Int, automatic_differentiation)
     prob = beam_optimization_problem(N, automatic_differentiation)
     sol = Optimization.solve(prob, Ipopt.Optimizer(); print_level = 0)
-    Optimization.successful_retcode(sol.retcode) || return sol.retcode
+    sol.retcode == Optimization.ReturnCode.Success || return sol.retcode
     Test.@test ≈(sol.objective, 350.0; atol = 1e-6)
     Test.@test ≈(sol.u, zeros(3 * (N + 1)); atol = 1e-6)
     return
@@ -175,7 +175,7 @@ function run_modelingtoolkit(N::Int, use_structural_simplify::Bool = true)
         sparse = true
     )
     sol = Optimization.solve(prob, Ipopt.Optimizer(); print_level = 0)
-    Optimization.successful_retcode(sol.retcode) || return sol.retcode
+    sol.retcode == Optimization.ReturnCode.Success || return sol.retcode
     Test.@test ≈(sol[loss], 350.0; atol = 1e-6)
     Test.@test ≈(sol[vars], zeros(3 * (N + 1)); atol = 1e-6)
     return
