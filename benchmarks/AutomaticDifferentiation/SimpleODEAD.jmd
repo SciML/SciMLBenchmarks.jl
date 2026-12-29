@@ -399,8 +399,7 @@ end
 
 function checked_backsolve(adj_prob, alg; kwargs...)
     adj_sol = try
-        solve(adj_prob, alg; save_everystep = false, save_start = false, save_end = true,
-            kwargs...)
+        solve(adj_prob, alg; save_everystep = false, save_start = false, kwargs..., save_end = true)
     catch err
         err isa DomainError || rethrow()
         throw(BacksolveFailure("reverse integration raised " * sprint(showerror, err)))
@@ -413,8 +412,17 @@ function checked_backsolve(adj_prob, alg; kwargs...)
     end
     final_state = last(adj_sol.u)
     all(isfinite, final_state) || throw(BacksolveFailure("non-finite reverse state at t0 = $t0"))
-    return final_state
+    return adj_sol
 end
+
+struct CheckedBacksolve{A}
+    alg::A
+end
+
+SciMLBase.forwarddiffs_model(alg::CheckedBacksolve) = SciMLBase.forwarddiffs_model(alg.alg)
+SciMLBase.forwarddiffs_model_time(alg::CheckedBacksolve) = SciMLBase.forwarddiffs_model_time(alg.alg)
+SciMLBase.solve(prob::ODEProblem, alg::CheckedBacksolve; kwargs...) =
+    checked_backsolve(prob, alg.alg; kwargs...)
 
 function diffeq_sen_l2(df, u0, tspan, p, t, alg = Tsit5();
         abstol = 1e-5, reltol = 1e-7,
@@ -424,13 +432,23 @@ function diffeq_sen_l2(df, u0, tspan, p, t, alg = Tsit5();
         abstol = abstol, reltol = reltol; kwargs...)
     dg(out, u, p, t, i) = (out.=u .- 1.0)
     if sensalg isa BacksolveAdjoint
-        SciMLBase.successful_retcode(sol) && !isempty(sol.t) && last(sol.t) == last(tspan) ||
-            error("Forward solve did not complete successfully before BacksolveAdjoint ($(sol.retcode))")
+        terminated = sol.retcode == SciMLBase.ReturnCode.Terminated
+        if !SciMLBase.successful_retcode(sol) || isempty(sol.t) ||
+                (!terminated && last(sol.t) != last(tspan))
+            throw(BacksolveFailure("forward solve did not reach its endpoint ($(sol.retcode))"))
+        end
+        lo, hi = minmax(first(tspan), last(sol.t))
+        if !all(time -> lo <= time <= hi, t)
+            throw(BacksolveFailure("forward solve did not cover all loss observations ($(sol.retcode))"))
+        end
         checkpoints = backsolve_checkpoints(sol.t)
-        adj_prob = SciMLSensitivity.ODEAdjointProblem(sol, sensalg, alg, t, dg; checkpoints)
-        final_state = checked_backsolve(adj_prob, alg; tstops = checkpoints, abstol, reltol)
-        # Backsolve stores [state adjoint; parameter gradient; reconstructed state].
-        return final_state[length(u0) .+ (1:length(p))]'
+        if terminated
+            checkpoints = filter(time -> lo <= time <= hi, checkpoints)
+        end
+        return adjoint_sensitivities(
+            sol, CheckedBacksolve(alg); t, dgdu_discrete = dg,
+            abstol, reltol, sensealg = sensalg, checkpoints
+        )[2]
     end
     adjoint_sensitivities(sol, alg; t, abstol = abstol, dgdu_discrete = dg,
         reltol = reltol, sensealg = sensalg)[2]
@@ -633,10 +651,12 @@ a loss function choice. For that we simply take the L2 norm of the solution.
 Each block records the time and relative error
 `maximum(abs, g .- g_ForwardDiff) / maximum(abs, g_ForwardDiff)` of the gradient it
 returns. The direct adjoint API can return the last gradient from a failed reverse solve.
-For `BacksolveAdjoint`, we solve the adjoint problem explicitly and require a successful
-return code, a saved endpoint at the initial time, and a finite augmented state there.
-An incomplete or non-finite reverse solve, or a `DomainError` during reverse integration,
-prints a diagnostic and records `missing` in both tables.
+For `BacksolveAdjoint`, we check the reverse ODE solution before
+`adjoint_sensitivities` extracts the gradient. We require a successful return code, a
+saved endpoint at the initial time, and a finite augmented state there. A forward
+callback may terminate the solve once all loss observation times are covered.
+An incomplete or non-finite solve, or a `DomainError` during reverse integration, prints
+a diagnostic and records `missing` in both tables.
 
 Brusselator and Pollution use reverse checkpoints spaced by 0.01 and 0.001,
 respectively, over the full time span. PKPD adds 61 geometrically spaced checkpoints from
