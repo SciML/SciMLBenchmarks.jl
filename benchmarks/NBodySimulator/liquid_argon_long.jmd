@@ -88,7 +88,8 @@ function run_benchmark!(results, t, integrators, tol...; c = ones(length(integra
 
         for (idx, i) in enumerate(integrators)
             push!(results, [
-                string(i), runtime[i], get_tol(idx)..., abs(ΔE[i]), nt[i], nf[i], c[idx]])
+                string(i), runtime[i], get_tol(idx)..., abs(ΔE[i]), nt[i], nf[i],
+                nt[i] > 0 ? runtime[i] / nt[i] : NaN])
         end
     end
     return results
@@ -111,6 +112,11 @@ symplectic_integrators = [
 ];
 ```
 
+The fixed weights below set the step sizes and tolerances for each integrator.
+Keeping the weights fixed makes the input grid reproducible. The results
+report measured seconds per accepted step, including time spent on rejected
+steps.
+
 ```julia
 config(integrators, c, τ) = [(alg = a, dt = τ*cₐ) for (a, cₐ) in zip(integrators, c)]
 
@@ -122,14 +128,6 @@ c_symplectic = ones(length(symplectic_integrators))
 benchmark(Dict(), Dict(), Dict(), Dict(), Dict(), Dict(), 10.0,
     config(symplectic_integrators, c_symplectic, τs))
 
-# results = DataFrame(:integrator=>String[], :runtime=>Float64[], :τ=>Float64[],
-#     :EnergyError=>Float64[], :timesteps=>Int[], :f_evals=>Int[], :cost=>Float64[]);
-# run_benchmark!(results, t, symplectic_integrators, τs)
-
-# c_symplectic .= results[!, :runtime] ./ results[!, :timesteps]
-# c_Verlet = c_symplectic[1]
-# c_symplectic /= c_Verlet
-
 c_symplectic = [
     1.00,   # VelocityVerlet
     1.05,   # VerletLeapfrog
@@ -140,7 +138,7 @@ c_symplectic = [
     3.74,   # Yoshida6
     8.44,   # KahanLi8
     15.76   # SofSpa10
-]
+];
 ```
 
 We will consider a longer simulation time
@@ -149,7 +147,7 @@ We will consider a longer simulation time
 t = 50.0
 
 results = DataFrame(:integrator=>String[], :runtime=>Float64[], :τ=>Float64[],
-    :EnergyError=>Float64[], :timesteps=>Int[], :f_evals=>Int[], :cost=>Float64[]);
+    :EnergyError=>Float64[], :timesteps=>Int[], :f_evals=>Int[], :seconds_per_step=>Float64[]);
 run_benchmark!(results, t, symplectic_integrators, τs, c = c_symplectic)
 ```
 
@@ -175,17 +173,11 @@ adaptive_integrators=[
 ];
 ```
 
-The Lennard-Jones potential is truncated at `R` without shifting or smoothing,
-so the acceleration is discontinuous whenever a pair crosses the cutoff. Below
-roughly `reltol = 1e-7` the adaptive controllers reject most of their proposed
-steps at those crossings and the cost per solve diverges (measured separately
-for `Tsit5` at N=128, `t = 10`, when the grid was chosen: 5 s at `reltol = 1.2e-4`, 66 s at `1.2e-7`, 2260 s at
-`1.2e-13`). At the loose end the `2^cₐ` cost scaling pushes the high-order
-solvers past the point where they solve the problem at all -- in the last
-published build `Vern9` at `reltol = 0.267` burned 15.4 h for an energy error
-of 325. This file integrates to `t = 50`, i.e. five times the cost per
-configuration of `liquid_argon.jmd`, so we use a correspondingly shorter grid
-inside the range the controller can track.
+The Lennard-Jones potential is truncated at `R`. Acceleration jumps when a
+pair of particles crosses the cutoff. Tight tolerances can cause repeated
+step rejections there. At the other end of the grid, scaling by `2^cₐ`
+can make the tolerance too loose to resolve the trajectory. Compare energy
+error and runtime across the grid below.
 
 ```julia
 function config(integrators, c, at, rt)
@@ -203,13 +195,6 @@ c_adaptive = ones(length(adaptive_integrators))
 benchmark(Dict(), Dict(), Dict(), Dict(), Dict(), Dict(), 10.0,
     config(adaptive_integrators, 1, ats[end], rts[end]))
 
-# results = DataFrame(:integrator=>String[], :runtime=>Float64[], :abstol=>Float64[],
-#    :reltol=>Float64[], :EnergyError=>Float64[], :timesteps=>Int[], :f_evals=>Int[], :cost=>Float64[]);
-# run_benchmark!(results, t, adaptive_integrators, ats[1], rts[1])
-
-# c_adaptive .= results[!, :runtime] ./ results[!, :timesteps]
-# c_adaptive /= c_Verlet
-
 c_adaptive = [
     3.55,   # Tsit5,
     7.84,   # Vern7,
@@ -217,7 +202,7 @@ c_adaptive = [
     3.56,   # DPRKN6,
     5.10,   # DPRKN8,
     8.85    # DPRKN12,
-]
+];
 ```
 
 We will consider a longer simulation time
@@ -226,7 +211,7 @@ We will consider a longer simulation time
 t = 50.0
 
 results = DataFrame(:integrator=>String[], :runtime=>Float64[], :abstol=>Float64[],
-    :reltol=>Float64[], :EnergyError=>Float64[], :timesteps=>Int[], :f_evals=>Int[], :cost=>Float64[]);
+    :reltol=>Float64[], :EnergyError=>Float64[], :timesteps=>Int[], :f_evals=>Int[], :seconds_per_step=>Float64[]);
 run_benchmark!(results, t, adaptive_integrators, ats, rts, c = c_adaptive)
 ```
 
@@ -237,7 +222,7 @@ The energy error as a function of runtime is given by
     xscale = :log10, yscale = :log10, xlabel = "Energy error", ylabel = "Runtime (s)")
 ```
 
-We will now compare the best performing solvers
+We now compare a subset of the symplectic and adaptive methods.
 
 ```julia
 t = 50.0
@@ -259,7 +244,7 @@ c_symplectic = [
 ]
 
 results1 = DataFrame(:integrator=>String[], :runtime=>Float64[], :τ=>Float64[],
-    :EnergyError=>Float64[], :timesteps=>Int[], :f_evals=>Int[], :cost=>Float64[]);
+    :EnergyError=>Float64[], :timesteps=>Int[], :f_evals=>Int[], :seconds_per_step=>Float64[]);
 run_benchmark!(results1, t, symplectic_integrators, τs, c = c_symplectic)
 
 adaptive_integrators=[
@@ -275,7 +260,7 @@ c_adaptive = [
 ]
 
 results2 = DataFrame(:integrator=>String[], :runtime=>Float64[], :abstol=>Float64[],
-    :reltol=>Float64[], :EnergyError=>Float64[], :timesteps=>Int[], :f_evals=>Int[], :cost=>Float64[]);
+    :reltol=>Float64[], :EnergyError=>Float64[], :timesteps=>Int[], :f_evals=>Int[], :seconds_per_step=>Float64[]);
 run_benchmark!(results2, t, adaptive_integrators, ats, rts, c = c_adaptive)
 
 append!(results1, results2, cols = :union)

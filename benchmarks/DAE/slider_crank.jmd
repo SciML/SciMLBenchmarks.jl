@@ -589,27 +589,13 @@ catch e
 end
 ```
 
-In the latest run IDA stops with `Unstable` at $t \approx 2.5 \times 10^{-4}$
-(of the $[0, 0.1]$ interval), with or without `init_all = false`, even though the
-initial conditions are consistent (DAE residual norm ≈ 6×10⁻¹⁴). We attribute
-this to the extreme stiffness from the elastic modulus (E = 2×10¹¹ Pa).
+The residual formulation is stiff because of the elastic modulus $E = 2 \times 10^{11}$ Pa. The output above reports the IDA outcome with and without `init_all = false`.
 
-By contrast, Rodas5P on the mass-matrix ODE form reaches $t = 0.1$ (see the
-reference solution above), so **formulation choice critically affects solver
-performance** for this problem: the mass-matrix form lets Rosenbrock methods
-handle the algebraic constraints through the singular mass matrix structure.
+The mass-matrix formulation lets Rosenbrock methods handle the algebraic constraints through the singular mass matrix structure. Compare its computed outcome with the residual formulation above.
 
 ## Work-Precision Diagrams
 
-We compare solvers across all three formulations using `WorkPrecisionSet` with
-`prob_choice` to overlay DAE, MTK, and mass-matrix results on the same plot.
-IDA operates on the DAE residual form, the MTK index-reduced form is solved
-with Rosenbrock methods, and the mass-matrix ODE form uses Rosenbrock
-and BDF methods. The MTK form is measured against its own reference. FBDF
-and NordsieckBDF on the mass-matrix form only complete the loosest tolerances;
-at tighter ones their step size collapses near t = 0, so they run with
-`dtmin = 1e-14`, which makes them stop with `DtLessThanMin` and drops those
-points from the diagram instead of letting the step size shrink toward 1e-300.
+We compare solvers across all three formulations using `WorkPrecisionSet` with `prob_choice` to overlay DAE, MTK and mass-matrix results on the same plot. IDA operates on the DAE residual form, the MTK index-reduced form is solved with Rosenbrock methods, and the mass-matrix ODE form uses Rosenbrock and BDF methods. The MTK form is measured against its own reference. FBDF and NordsieckBDF use `dtmin = 1e-14` to limit step-size collapse. Solves that stop before the final time do not contribute points to the diagram.
 
 ```julia
 probs = [prob_dae, prob_mtk, prob_mm]
@@ -679,12 +665,7 @@ plot(wp, title = "Slider-Crank: Timeseries Error (L2)")
 
 ## Verification against ARCHIMEDE Reference
 
-The IVP Test Set (`crank.f`, `solut` subroutine) provides reference values at
-t = 0.1. We compare both reference solutions against these values: the
-mass-matrix reference and the MTK reference. The table prints the relative
-error of each. In the latest run the mass-matrix reference matches all nine
-values to relative errors of at most `7.2e-8` and the MTK reference to at most
-`3e-8`; both give $\lambda_3 \approx 25.30$.
+The IVP Test Set (`crank.f`, `solut` subroutine) provides reference values at $t = 0.1$. The table compares both the mass-matrix and MTK references against those values and prints their relative errors.
 
 ```julia
 archimede_refs = Dict(

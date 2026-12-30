@@ -78,10 +78,8 @@ singular SCCs and is unstable under Rosenbrock methods. DAE residual solvers
 (`IDA`, `DASKR`, `DASSL`) are omitted for the same singular mass-matrix structure
 on this problem. `rodas()` is too slow at low tolerances.
 
-RADAU prints `EXIT OF RADAU … MATRIX IS REPEATEDLY SINGULAR` during this
-sweep and the first timeseries sweep. The message comes from the loosest
-pair, abstol 1e-5 with reltol 1e-1. The chunk below shows where each Radau
-implementation ends at that pair.
+For the loosest tolerance pair, check how far each Radau implementation
+integrates. The final time and return code help explain any missing points.
 
 ```julia
 for (name, alg) in (("radau", radau()), ("radau5", radau5()),
@@ -92,13 +90,6 @@ for (name, alg) in (("radau", radau()), ("radau5", radau5()),
             ", steps = ", length(sol.t) - 1)
 end
 ```
-
-At reltol 1e-1 the Fortran codes RADAU and RADAU5 take 14 steps, against
-304 for RadauIIA5. They then stop at t ≈ 0.0126 of 0.2 because their Newton
-iteration matrix is singular. That point is therefore missing from the
-`radau` curve in this diagram and in the first timeseries diagram. RadauIIA5
-completes the interval, and RADAU completes every tighter pair.
-
 
 The benchmark suite is generated automatically via `DiffEqDevTools.autobenchmark`
 with the `DAE` profile on the singular mass-matrix formulation

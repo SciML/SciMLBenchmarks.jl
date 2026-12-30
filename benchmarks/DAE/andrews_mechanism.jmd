@@ -432,13 +432,7 @@ for j in 1:7
 end
 ```
 
-Left to itself, index reduction picks ε and ε̇ as the differential states, for
-which this matrix is singular at $t = 0$, and every solver fails at the first
-step. With β (or Θ) as the free angle the matrix is well-conditioned. The 25
-unknowns of the reduced system are β and β̇ (differential) and 23 algebraic
-variables: the other six angles, six first and five second derivatives of the
-angles (dummy derivatives introduced by the index reduction), and the six
-multipliers. The remaining velocities and accelerations are observed variables.
+Without a state priority, index reduction selects ε and ε̇ as differential states, for which this matrix is singular at $t = 0$. With β or Θ as the free angle the matrix is well-conditioned. The 25 unknowns of the reduced system are β and β̇ as differential states and 23 algebraic variables comprising the other six angles, their dummy derivatives and the six multipliers. The remaining velocities and accelerations are observed variables.
 
 
 ## Reference Solution
@@ -562,11 +556,7 @@ each formulation with standard solvers to demonstrate this challenge.
 
 ### Mass-Matrix ODE Form
 
-The singular mass matrix $K = \text{diag}(I_{14}, 0_{13})$ creates difficulties
-for standard implicit methods. Without DIMOFIND index hints, solvers cannot
-exploit the Hessenberg structure. In the latest run, Rodas5P, FBDF and
-NordsieckBDF all stop with `MaxIters`, and the Fortran RADAU/RADAU5 codes stop
-at $t = 0$ with a repeatedly singular iteration matrix.
+The singular mass matrix $K = \text{diag}(I_{14}, 0_{13})$ creates difficulties for standard implicit methods. DIMOFIND index hints let applicable solvers exploit the Hessenberg structure.
 
 ```julia
 println("=== Mass-Matrix ODE Form ===")
@@ -673,35 +663,19 @@ wp = WorkPrecisionSet(probs, abstols, reltols, setups;
 plot(wp; title = "Andrews' Mechanism WPD")
 ```
 
-In the latest run the MTK solvers take roughly 5–85 ms per solve and RADAU5 on
-the mass-matrix form 55–210 ms. Rodas5P and Rodas4P reduce their error steadily
-with tolerance, down to about `1e-4`; FBDF and NordsieckBDF do not at the
-loosest tolerances. RADAU5's final-point errors stay between about 1 and 300,
-because they include the accelerations and multipliers (of order `1e5`) and are
-measured against a reference solved at only `3e-8`. The two sets of errors
-cover different variables and use different references, so only the timings
-compare directly.
+The two sets of errors cover different variables and use different references. RADAU5's final-point errors include accelerations and multipliers, and its reference is solved at `3e-8`. Compare timings directly but interpret errors within each formulation.
 
 ## Conclusion
 
 Andrews' squeezing mechanism is one of the most challenging standard DAE
 benchmarks. This index-3 problem reveals fundamental solver limitations:
 
-- **Mass-matrix ODE:** Standard implicit solvers (Rosenbrock, BDF) do not reach
-  the final time (`MaxIters`), and RADAU/RADAU5 without index hints fail at
-  $t = 0$ with a repeatedly singular iteration matrix.
-- **DAE residual:** IDA (Sundials) cannot handle index-3 DAEs (designed for
-  index-1 only).
-- **MTK index-reduced:** with initial conditions only on β and β̇ and those two
-  selected as the differential states, Rodas5P, Rodas4P, FBDF and NordsieckBDF
-  all reach $t = 0.03$ at `1e-6`, matching the PSIDE positions to relative
-  errors between about `2e-8` (Rodas) and `7e-6` (NordsieckBDF). The state
-  selection matters: with ε as the free angle, which index reduction picks
-  without `state_priority`, the reduced system is singular at $t = 0$.
-- **RADAU5 with DIMOFIND:** the only approach tested here that succeeds on the
-  unreduced index-3 form; it matches the PSIDE reference positions to relative
-  errors below `2e-8`. The Hessenberg index dimensions `(14, 7, 6)` are essential
-  for correct error estimation and step size control on this index-3 system.
+- **Mass-matrix ODE** uses the unreduced system.
+- **DAE residual** uses IDA, which is designed for index-1 systems.
+- **MTK index-reduced** selects β and β̇ as differential states. Selecting ε instead makes the reduced system singular at $t = 0$.
+- **RADAU5 with DIMOFIND** uses Hessenberg index dimensions `(14, 7, 6)` for error estimation and step size control.
+
+Compare the printed solver outcomes and reference errors above.
 
 ```julia, echo = false
 using SciMLBenchmarks
