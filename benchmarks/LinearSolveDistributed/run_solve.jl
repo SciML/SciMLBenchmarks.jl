@@ -11,12 +11,10 @@
 # solves, and gathers the full solution back into sol.u on every rank (this is the
 # replicated-SparseMatrixCSC path). Rank 0 prints one CSV line:
 #
-#   ranks,N,nnz,solver,pc,time_s,residual,retcode
+#   ranks,N,nnz,solver,pc,time_s,residual,iters,retcode
 #
 # so the orchestrating .jmd can parse it directly. All correctness checking
 # (residual < tol) happens here, on the worker, and a failure exits nonzero.
-#
-#   ranks,N,nnz,solver,pc,time_s,residual,iters,retcode
 
 using LinearAlgebra
 using SparseArrays
@@ -67,6 +65,42 @@ function laplacian_2d(m::Int)
     return sparse(I, J, V, n, n)
 end
 
+function checked_residual(A, b, sol, gate)
+    res = norm(A * sol.u - b) / norm(b)
+    valid = SciMLBase.successful_retcode(sol.retcode) && res < gate
+    worst = MPI.Allreduce(valid ? res : Inf, max, COMM)
+    if !isfinite(worst)
+        if !valid
+            println(stderr, "SOLVE FAILURE on rank $RANK: retcode $(sol.retcode), residual $res (gate $gate)")
+        end
+        MPI.Barrier(COMM)
+        exit(2)
+    end
+    return worst
+end
+
+function measure_solves(solve_once, A, b, gate, bench_seconds, bench_samples)
+    # Warm-up triggers compilation and PETSc setup before timing.
+    sol = solve_once()
+    res = checked_residual(A, b, sol, gate)
+    best = (time = Inf, residual = res, iters = sol.iters, retcode = sol.retcode)
+
+    # PETSc solves are collective. Measure the slowest rank and stop together.
+    start = MPI.Wtime()
+    for _ in 1:bench_samples
+        MPI.Barrier(COMM)
+        t0 = MPI.Wtime()
+        sol = solve_once()
+        elapsed = MPI.Allreduce(MPI.Wtime() - t0, max, COMM)
+        res = checked_residual(A, b, sol, gate)
+        if elapsed < best.time
+            best = (time = elapsed, residual = res, iters = sol.iters, retcode = sol.retcode)
+        end
+        MPI.Allreduce(MPI.Wtime() - start, max, COMM) >= bench_seconds && break
+    end
+    return best
+end
+
 function main()
     N = length(ARGS) >= 1 ? parse(Int, ARGS[1]) : 10_000
     solver = length(ARGS) >= 2 ? Symbol(ARGS[2]) : :gmres
@@ -88,65 +122,24 @@ function main()
         ksp_options = (ksp_norm_type = "unpreconditioned",)
     )
 
-    # Tolerances are env-overridable. Default reltol is deliberately loose (1e-8)
-    # because preconditioned Krylov methods (e.g. GAMG-CG) converge in the
-    # *preconditioned* residual norm, so the *true* relative residual they reach
-    # is looser — asking for 1e-10 true residual makes LinearSolve's a-posteriori
-    # safety check reject an otherwise-converged solve. 1e-8 is comfortably
-    # achievable and still a tight benchmark target.
     rtol = parse(Float64, get(ENV, "BENCH_RELTOL", "1e-8"))
     atol = parse(Float64, get(ENV, "BENCH_ABSTOL", "1e-12"))
-    # Correctness gate for the warm-up: pass if the true residual is within ~100×
-    # of the requested reltol (accounts for the preconditioned-vs-true gap above).
     gate = 100 * rtol
 
-    # Warm-up solve (excluded from timing): triggers compilation + PETSc setup.
-    let cache = SciMLBase.init(LinearProblem(A, b), alg; abstol = atol, reltol = rtol)
-        sol = solve!(cache)
-        PETScExt.cleanup_petsc_cache!(cache)
-        # Correctness gate — a fast wrong answer must not be reported.
-        res = norm(A * sol.u - b) / norm(b)
-        if MPI.Allreduce(Int(res < gate), min, COMM) == 0
-            res < gate || println(stderr, "RESIDUAL FAILURE on rank $RANK: $res (gate $gate)")
-            MPI.Barrier(COMM)
-            exit(2)
-        end
-    end
-
-    # PETSc solves are collective. A rank-local time limit can leave one rank
-    # waiting for a solve that the others will never start. Agree on the slowest
-    # rank's time for each sample and on when to stop taking samples.
     bench_seconds = parse(Float64, get(ENV, "BENCH_SECONDS", "5"))
     bench_samples = parse(Int, get(ENV, "BENCH_SAMPLES", "3"))
     bench_seconds > 0 || error("BENCH_SECONDS must be positive")
     bench_samples > 0 || error("BENCH_SAMPLES must be positive")
 
-    t = Inf
-    start = MPI.Wtime()
-    for _ in 1:bench_samples
-        MPI.Barrier(COMM)
-        t0 = MPI.Wtime()
-        c = SciMLBase.init(LinearProblem(A, b), alg; abstol = atol, reltol = rtol)
-        solve!(c)
-        PETScExt.cleanup_petsc_cache!(c)
-        t = min(t, MPI.Allreduce(MPI.Wtime() - t0, max, COMM))
-        MPI.Allreduce(MPI.Wtime() - start, max, COMM) >= bench_seconds && break
+    result = measure_solves(A, b, gate, bench_seconds, bench_samples) do
+        cache = SciMLBase.init(LinearProblem(A, b), alg; abstol = atol, reltol = rtol)
+        sol = solve!(cache)
+        PETScExt.cleanup_petsc_cache!(cache)
+        return sol
     end
 
-    # Recompute a residual + retcode + iteration count on a fresh solve for the
-    # report line. sol.iters matters a lot for iterative solvers: the iteration
-    # count is the honest measure of solver work, and it must stay ~constant
-    # across ranks for a strong-scaling ratio to be meaningful — so we surface it,
-    # never hide it.
-    cache = SciMLBase.init(LinearProblem(A, b), alg; abstol = atol, reltol = rtol)
-    sol = solve!(cache)
-    res = norm(A * sol.u - b) / norm(b)
-    rc = sol.retcode
-    iters = sol.iters
-    PETScExt.cleanup_petsc_cache!(cache)
-
     if RANK == 0
-        println("$NPROC,$n,$(nnz(A)),$solver,$pc,$t,$res,$iters,$rc")
+        println("$NPROC,$n,$(nnz(A)),$solver,$pc,$(result.time),$(result.residual),$(result.iters),$(result.retcode)")
     end
 
     # NB: do NOT call MPI.Finalize() here. PETSc registers GC finalizers that
@@ -157,4 +150,6 @@ function main()
     return MPI.Barrier(COMM)
 end
 
-main()
+if abspath(PROGRAM_FILE) == @__FILE__
+    main()
+end
