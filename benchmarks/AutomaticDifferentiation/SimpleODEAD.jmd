@@ -404,7 +404,7 @@ function checked_backsolve(adj_prob, alg; kwargs...)
         err isa DomainError || rethrow()
         throw(BacksolveFailure("reverse integration raised " * sprint(showerror, err)))
     end
-    t0 = last(adj_prob.tspan)
+    t0 = last(adj_sol.prob.tspan)
     last_time = isempty(adj_sol.t) ? nothing : last(adj_sol.t)
     if !SciMLBase.successful_retcode(adj_sol) || last_time != t0
         throw(BacksolveFailure("reverse integration did not complete successfully at t0 = $t0 " *
@@ -428,28 +428,40 @@ function diffeq_sen_l2(df, u0, tspan, p, t, alg = Tsit5();
         abstol = 1e-5, reltol = 1e-7,
         sensalg = InterpolatingAdjoint(), backsolve_checkpoints = identity, kwargs...)
     prob = ODEProblem(df, u0, tspan, p)
-    sol = solve(prob, alg, sensealg = SciMLSensitivity.SensitivityADPassThrough(),
-        abstol = abstol, reltol = reltol; kwargs...)
-    dg(out, u, p, t, i) = (out.=u .- 1.0)
+    dg(out, u, p, t, i) = (out .= u .- 1.0)
     if sensalg isa BacksolveAdjoint
+        integrator = init(prob, alg; abstol, reltol, kwargs...)
+        solve!(integrator)
+        sol = integrator.sol
+        t0, tf = sol.prob.tspan
+        reached = integrator.t
         terminated = sol.retcode == SciMLBase.ReturnCode.Terminated
-        if !SciMLBase.successful_retcode(sol) || isempty(sol.t) ||
-                (!terminated && last(sol.t) != last(tspan))
+        if !SciMLBase.successful_retcode(sol) || (!terminated && reached != tf)
             throw(BacksolveFailure("forward solve did not reach its endpoint ($(sol.retcode))"))
         end
-        lo, hi = minmax(first(tspan), last(sol.t))
-        if !all(time -> lo <= time <= hi, t)
+        lo, hi = minmax(t0, reached)
+        covered(time) = lo <= convert(typeof(reached), time) <= hi
+        if !all(covered, t)
             throw(BacksolveFailure("forward solve did not cover all loss observations ($(sol.retcode))"))
         end
-        checkpoints = backsolve_checkpoints(sol.t)
+        if isempty(sol.t) || last(sol.t) != reached
+            # Preserve the caller's checkpoint grid before saving the state needed to start the adjoint.
+            checkpoints = backsolve_checkpoints(copy(sol.t))
+            _, saved_endpoint = SciMLBase.savevalues!(integrator, true)
+            saved_endpoint || throw(BacksolveFailure("could not save the forward endpoint at t = $reached"))
+        else
+            checkpoints = backsolve_checkpoints(sol.t)
+        end
         if terminated
-            checkpoints = filter(time -> lo <= time <= hi, checkpoints)
+            checkpoints = filter(covered, checkpoints)
         end
         return adjoint_sensitivities(
             sol, CheckedBacksolve(alg); t, dgdu_discrete = dg,
             abstol, reltol, sensealg = sensalg, checkpoints
         )[2]
     end
+    sol = solve(prob, alg, sensealg = SciMLSensitivity.SensitivityADPassThrough(),
+        abstol = abstol, reltol = reltol; kwargs...)
     adjoint_sensitivities(sol, alg; t, abstol = abstol, dgdu_discrete = dg,
         reltol = reltol, sensealg = sensalg)[2]
 end
@@ -654,7 +666,9 @@ returns. The direct adjoint API can return the last gradient from a failed rever
 For `BacksolveAdjoint`, we check the reverse ODE solution before
 `adjoint_sensitivities` extracts the gradient. We require a successful return code, a
 saved endpoint at the initial time, and a finite augmented state there. A forward
-callback may terminate the solve once all loss observation times are covered.
+callback may terminate the solve once all loss observation times are covered. Backsolve also
+retains the last integrated state internally if the forward save grid omits it. The loss
+observation times and the input grid used to choose checkpoints stay the same.
 An incomplete or non-finite solve, or a `DomainError` during reverse integration, prints
 a diagnostic and records `missing` in both tables.
 
@@ -695,6 +709,81 @@ end
 ```
 
 ```julia
+@testset "Report missing Backsolve timings and errors" begin
+    failed_gradient = _adjoint_methods.backsol.user
+    failed_timing = _adjoint_methods.backsol.adjc
+    working = _adjoint_methods.interp.user
+    gradients = map_adjoint_methods() do alg
+        alg === failed_gradient && throw(BacksolveFailure("gradient test"))
+        [1.0]
+    end
+    timed_failed_gradient = Ref(false)
+    timings = map_adjoint_methods(; gradients) do alg
+        alg === failed_gradient && (timed_failed_gradient[] = true)
+        alg === failed_timing && throw(BacksolveFailure("timing test"))
+        1.0
+    end
+    errors = adjoint_relerrs([1.0], gradients, timings)
+    rows = map(alg -> findfirst(method -> method === alg, ADJOINT_METHODS),
+        [failed_gradient, failed_timing, working])
+    @test !timed_failed_gradient[]
+    @test isequal(timings[rows], [missing, missing, 1.0])
+    @test isequal(errors[rows], [missing, missing, 0.0])
+end
+```
+
+```julia
+@testset "Backsolve forward endpoints" begin
+    rhs(u, p, t) = p[1] .* u
+    initial = [2.0]
+    params = [0.2]
+    function exact_gradient(t0, observations)
+        sum(observations) do t
+            elapsed = t - t0
+            u = only(initial) * exp(only(params) * elapsed)
+            (u - 1) * elapsed * u
+        end
+    end
+
+    for (span, observations, options) in (
+            ((0.0, 1.0), [0.0, 0.25, 0.5], (; saveat = [0.0, 0.25, 0.5, 0.9])),
+            ((0.0, 1.0), [0.0, 0.25, 0.5], (; saveat = [0.0, 0.25, 0.5, 0.9], save_end = false)),
+            ((0.0, 1.0), [0.0, 0.25, 0.5], (; saveat = [0.0, 0.25, 0.5, 0.9], save_end = true)),
+            ((0.0, 1 // 3), [0.0, 0.125, 0.25], (;)),
+            ((0.0, 1 // 3), [0 // 1, 1 // 8, 1 // 4, 1 // 3], (;)),
+            ((1.0, 0.0), [1.0, 0.75, 0.5], (; saveat = [1.0, 0.75, 0.5, 0.1], save_end = false)),
+        )
+        @testset "tspan=$span, options=$options" begin
+            grid = solve(ODEProblem(rhs, initial, span, params), Tsit5();
+                abstol = 1e-11, reltol = 1e-11, options...).t
+            preserve_grid = times -> begin
+                @test times == grid
+                times
+            end
+            for checkpointing in (false, true)
+                g = diffeq_sen_l2(rhs, initial, span, params, observations;
+                    sensalg = BacksolveAdjoint(; checkpointing),
+                    backsolve_checkpoints = preserve_grid, abstol = 1e-11, reltol = 1e-11,
+                    options...)
+                @test only(g) ≈ exact_gradient(first(span), observations) atol=1e-8
+            end
+        end
+    end
+
+    stop = DiscreteCallback((u, t, integrator) -> t == 0.75, SciMLBase.terminate!;
+        save_positions = (false, false))
+    options = (; callback = stop, tstops = [0.75], saveat = [0.0, 0.25, 0.5],
+        save_end = false, abstol = 1e-11, reltol = 1e-11, sensalg = BacksolveAdjoint())
+    # An observation at the unsaved termination time must use the state where the solver stopped.
+    observations = [0.0, 0.25, 0.5, 0.75]
+    g = diffeq_sen_l2(rhs, initial, (0.0, 1.0), params, observations; options...)
+    @test only(g) ≈ exact_gradient(0.0, observations) atol=1e-8
+    @test_throws BacksolveFailure diffeq_sen_l2(rhs, initial, (0.0, 1.0), params,
+        [observations; 0.9]; options...)
+    @test_throws BacksolveFailure diffeq_sen_l2(rhs, initial, (0.0, 1.0), params,
+        observations; sensalg = BacksolveAdjoint(), adaptive = false, dt = 0.125, maxiters = 1)
+end
+
 @testset "Reject partial reverse solves" begin
     reverse_prob = ODEProblem((u, p, t) -> u, [1.0], (1.0, 0.0))
     @test_throws BacksolveFailure checked_backsolve(
@@ -724,7 +813,9 @@ adjoint_lv = let
     end
     @time lsol4 = numerical_sen_l2(lvdf, lvu0, lvtspan, lvp, lvt, Tsit5(); tols...);
     @test maximum(abs, lsol1 .- lsol2)/maximum(abs, lsol1) < 0.2
-    @test all(g -> ismissing(g) || relerr(lsol1, g) < 0.2, lsol3)
+    accurate_adjoint(g) = !ismissing(g) && relerr(lsol1, g) < 0.2
+    @test !accurate_adjoint(missing)
+    @test all(accurate_adjoint, lsol3)
     @test maximum(abs, lsol1 .- lsol4)/maximum(abs, lsol1) < 0.2
     t1 = @belapsed auto_sen_l2($lvdf, $lvu0, $lvtspan, $lvp, $lvt, $(Tsit5());
         diffalg = $(ForwardDiff.gradient), $tols...);
@@ -846,6 +937,15 @@ adjoint_pkpd = let
     pts = 0:0.5:50
     early_checkpoints = 10.0 .^ range(-16, -1; length = 61)
     pkpd_checkpoints(saved_times) = sort!(union(saved_times, early_checkpoints))
+    @testset "PKPD checkpoints preserve the saved times" begin
+        saved_times = [0.0, 0.5, 1.0]
+        checkpoints = pkpd_checkpoints(saved_times)
+        @test checkpoints == [0.0; early_checkpoints; 0.5; 1.0]
+        checkpoints[end] = 2.0
+        @test saved_times == [0.0, 0.5, 1.0]
+        saved_times[end] = 1.5
+        @test pkpd_checkpoints(saved_times) == [0.0; early_checkpoints; 0.5; 1.5]
+    end
     # need to use lower tolerances to avoid running into the complex domain because of exponentiation
     pkpdsol1 = @time auto_sen_l2((pkpdf.f), pkpdu0, pkpdtspan, pkpdp, pts,
         (Tsit5()); callback = pkpdcb, tstops = 0:24:240,
