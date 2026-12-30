@@ -553,8 +553,8 @@ function solution_quality(nlp, x)
 
     grad_norm = try
         g = NLPModels.grad(nlp, x)
-        proj = clamp.(x .- g, meta.lvar, meta.uvar)
-        maximum(abs, x .- proj; init = 0.0)
+        projected = clamp.(g, x .- meta.uvar, x .- meta.lvar)
+        maximum(abs, projected; init = 0.0)
     catch
         NaN
     end

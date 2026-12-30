@@ -6,6 +6,14 @@ using Test
 
 include("cutest_benchmark_utils.jl")
 
+struct LinearQualityModel{M}
+    meta::M
+    slope::Vector{Float64}
+end
+
+NLPModels.obj(model::LinearQualityModel, x) = sum(model.slope .* (x .- model.meta.x0))
+NLPModels.grad(model::LinearQualityModel, x) = copy(model.slope)
+
 # Keep the solver budget unchanged while testing deliberate hangs.
 hard_timeout_seconds(::Float32) = 25.0
 
@@ -67,6 +75,20 @@ try
                     finalize(nlp)
                 end
             end
+        end
+
+        @testset "Projected gradient at large coordinates" begin
+            x = [1.0e16, 1.0e16, 1.0e16, -1.0e16]
+            meta = (;
+                x0 = x, ncon = 0,
+                lvar = [-Inf, x[2], x[3], -Inf],
+                uvar = [Inf, Inf, x[3], x[4]],
+            )
+            quality = solution_quality(LinearQualityModel(meta, [0.125, 0.5, 10.0, -2.0]), x)
+            @test quality.grad_norm == 0.125
+            @test quality.cons_viol == 0.0
+            stationary = solution_quality(LinearQualityModel(meta, [0.0, 0.5, 10.0, -2.0]), x)
+            @test stationary.grad_norm == 0.0
         end
 
         @testset "Worker startup from a document module" begin
