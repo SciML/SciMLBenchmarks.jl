@@ -120,9 +120,7 @@ for (name, _) in rode_algs
 end
 ```
 
-All three sit at order 1. `RandomHeun` costs a second right-hand side evaluation per step and
-does not convert it into a rate, for the same reason the classical methods below do not: the
-second stage is an expansion the path does not support.
+`RandomHeun` uses a second right-hand side evaluation per step. Compare the fitted rates reported above.
 
 ```julia
 dts = TEND ./ STEPS
@@ -164,10 +162,7 @@ end
         maximum(abs, ode_results["Euler (order 1)"] .- rode_results["RandomEM"]))
 ```
 
-Nominal orders 1, 5 and 9 all measure close to 1. `Vern9` buys a smaller constant and no rate;
-`Tsit5` spends six stages per step to land beside `Euler`. `Euler` on the interpolated path
-agrees with `RandomEM` to rounding error, printed above, which is the expected identity: at
-order 1 the two formulations coincide.
+Compare the fitted rates and errors for the nominal orders 1, 5 and 9. Euler on the interpolated path and `RandomEM` use equivalent order-1 formulations, and their computed difference is printed above.
 
 ```julia
 plt = plot(xscale = :log10, yscale = :log10, xlabel = "dt", ylabel = "strong error",
@@ -219,10 +214,7 @@ plot!(plt, dts, dts .^ 2 .* (taylor_results["RandomTaylor15"][end] / dts[end]^2)
 plt
 ```
 
-`RandomTaylor15` measures close to order 2, with four right-hand side evaluations per step. That is half
-an order above the pathwise order 1.5 of the scheme, the same gain that takes the Euler scheme
-from pathwise order $1/2$ to strong order 1. `Vern9` starts ahead on its smaller constant and is
-overtaken within the range shown, since its error only falls at order 1.
+`RandomTaylor15` uses four right-hand side evaluations per step. Compare its computed rate and error with the other methods.
 
 ## Work-precision
 
@@ -294,24 +286,13 @@ end
 plt
 ```
 
-Below its floor `RandomTaylor15` is not an option, and for coarse answers the order-1 methods
-are cheaper. By `dt = 1/4096` they cost about as much as `RandomTaylor15` does at `dt = 1/1024`,
-and its error there is below all of theirs; from that point on each halving of the step divides
-its error by four and theirs by two.
+Compare the measured error against wall-clock time. The stored-path traversal gives `RandomTaylor15` a cost that depends on the path grid.
 
 ## What this means for choosing a solver
 
-Throwing classical order at a RODE does not raise the rate. The three classical tableaus
-measured here, of nominal order 1, 5 and 9, all land at order 1 alongside `RandomEM`,
-`RandomHeun` and `RandomTamedEM`, and the differences between those six are constants:
-evaluating $W$ at more points inside the step did not raise the rate for any of them.
+Compare the observed convergence rates for the three classical tableaus and the dedicated RODE solvers above.
 
-Getting past order 1 takes a step that uses the path *between* its endpoints, and that needs
-the path on a grid finer than the solver steps, which is the case in most applications where
-the noise is measured data or generated once at high resolution. `RandomTaylor15` gets close to
-order 2 that way. Its price is a time floor proportional to the length of the stored path, so
-it is the method to use when the error wanted is below what the order-1 methods reach in that
-time, as the tables above show, and `RandomEM` or `Vern9` remain cheaper for coarse answers.
+Using the path between step endpoints requires a grid finer than the solver steps. Compare the measured rates and timings to assess the tradeoff for `RandomTaylor15`.
 
 ```julia, echo = false
 using SciMLBenchmarks

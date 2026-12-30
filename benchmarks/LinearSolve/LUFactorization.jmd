@@ -24,13 +24,8 @@ function luflop(m, n = m; innerflop = 2)
     end
 end
 
-# LinearSolve's LoadMKL_JLL preference defaults to false on AMD EPYC (this
-# runner's CPU; SciML/LinearSolve.jl#518), and when it is false MKL_jll is not loaded
-# at all, so MKLLUFactorization throws instead of running. This folder's
-# Project.toml sets the preference to true precisely so MKL IS measured here:
-# whether MKL still loses to OpenBLAS and RF on EPYC is a question this
-# benchmark should answer, not assume. The probe is a safety net: if MKL
-# still cannot load, say so on the page rather than erroring the sweep.
+# The folder requests MKL through LoadMKL_JLL. Probe the current environment
+# before including the MKL timings (SciML/LinearSolve.jl#518).
 mkl_works = try
     solve(LinearProblem(Matrix(8.0I, 8, 8), ones(8)), MKLLUFactorization())
     true

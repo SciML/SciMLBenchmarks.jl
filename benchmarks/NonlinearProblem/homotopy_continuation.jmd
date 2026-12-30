@@ -307,11 +307,7 @@ res_quad = benchmark_case(HomotopyProblem(h_quad, copy(u0_quad)),
 result_table(res_quad)
 ```
 
-All solvers find the root. Direct methods need 2–28 residual calls against 62–84 for the
-homotopy solvers — this is the constant-factor path-traversal overhead you pay for homotopy
-when the direct solve was never in danger. With matched `NewtonRaphson`,
-`predictor = :secant`, and `initial_step_factor = 0.1`, `KantorovichHomotopy` uses slightly
-fewer residual calls than `HomotopySweep` (62 vs 69).
+Compare the computed residual calls, return codes and timings for direct and homotopy methods. Homotopy methods traverse a parameter path before reaching the target problem.
 
 ## Problem 2: S-curve with folds
 
@@ -324,29 +320,7 @@ res_fold = benchmark_case(HomotopyProblem(h_fold, copy(u0_fold)),
 result_table(res_fold)
 ```
 
-This is the problem homotopy methods exist for. Starting from the lower sheet, the
-iterate must cross the region containing both critical points of the cubic. Methods
-that enforce residual decrease get trapped at the spurious stationary point near
-``u = -1`` (`TrustRegion` stalls; `LevenbergMarquardt` fails after a large number of
-residual calls). Undamped `NewtonRaphson` and `Broyden` reach the root only via an
-uncontrolled jump across the non-monotone region — that happens to work here because
-the ``\lambda = 1`` cubic has a single real root, but it is exactly the failure mode
-that returns a wrong-basin root when multiple roots exist. `ArcLengthContinuation`
-(with either predictor) follows the branch connected to the starting point, rounding both
-folds in the augmented ``(u, \lambda)`` space. Both `HomotopySweep` variants stop at the
-first fold, ``(\lambda, u) \approx (5/6, -1)``, and report `MaxIters`; their target
-endpoint residual is ``\|f(u)\|_\infty = 1.0`` and ``\|u - u^*\|_\infty = 3.1`` is the
-distance from ``u = -1`` to the root. This is the expected limit of monotone
-natural-parameter continuation: past ``\lambda = 5/6`` the branch it is tracking no longer
-exists. `KantorovichHomotopy (NewtonRaphson)` reports `Success` in 78 residual calls here,
-but not by tracking around the fold: its adaptive step jumps from ``\lambda \approx 0.565``
-straight to ``\lambda = 1.0`` past the fold, where `NewtonRaphson` jumps across the
-critical points onto the upper sheet. That lands on ``u^*`` only because the
-``\lambda = 1`` cubic has a single real root; on a problem with multiple roots at
-``\lambda = 1`` the same jump could converge to a different branch (reported separately as
-`other branch`). The default `solve(prob)` dispatch (`HomotopyPolyAlgorithm`: the sweep,
-then `ArcLengthContinuation` from where the sweep stopped) reaches the root by following
-the curve, but is the most expensive successful solver here (2401 residual calls).
+The lower-sheet start must cross the region containing both critical points of the cubic. Monotone natural-parameter continuation cannot follow the branch past its fold at ``(\lambda, u) = (5/6, -1)``. Arclength continuation can follow the curve through folds in augmented ``(u, \lambda)`` space. A solver that jumps across a fold can reach a different branch when multiple target roots exist. Compare the printed return codes, branch checks and residual calls.
 
 ## Problem 3: n = 50 coupled cubic, good start
 
@@ -359,9 +333,7 @@ res_cubic_good = benchmark_case(HomotopyProblem{true}(h_cubic!, ones(N_CUBIC)),
 result_table(res_cubic_good)
 ```
 
-From the good start (which is already the target root) the direct methods converge
-essentially immediately, while the homotopy solvers still traverse the entire
-``\lambda`` path — the worst case for continuation overhead.
+The good start is already the target root. Compare its results with the bad-start case to assess the cost of traversing the homotopy path.
 
 ## Problem 3b: n = 50 coupled cubic, bad start
 
@@ -441,39 +413,7 @@ save("homotopy_summary.svg", fig)
 
 # Discussion
 
-The takeaways match the theory of embedding homotopies:
-
- 1. **Direct methods win when they work.** On the monotone quadratic and the coupled
-    cubic from a good start, direct Newton/quasi-Newton methods need far fewer
-    residual calls than the homotopy solvers and are much faster in wall time
-    (from the good start, `NewtonRaphson` needs 52 residual calls against 779–2133 for
-    the homotopy solvers). Homotopy traverses the full ``\lambda`` path no matter
-    how easy the target problem is, so it should never be the default for problems where
-    a decent initial guess exists.
- 2. **Homotopy pays off when the direct solve is fragile.** On the S-curve problem the
-    residual-decrease-enforcing methods (`TrustRegion`, `LevenbergMarquardt`) stall
-    from the lower-sheet start, and the methods that do succeed do so by an
-    uncontrolled basin jump that would silently return a wrong-basin root on problems
-    with multiple ``\lambda = 1`` roots. `ArcLengthContinuation` delivers the root
-    *connected to the starting configuration* — success there is a property of the
-    algorithm, not luck. Monotone natural-parameter continuation is limited at a fold:
-    both `HomotopySweep` variants fail with `MaxIters` near ``\lambda = 5/6``, while
-    `KantorovichHomotopy` only reaches ``u^*`` by stepping over the fold to
-    ``\lambda = 1`` and relying on `NewtonRaphson` to jump onto the upper sheet.
- 3. **Natural-parameter controllers vs. arclength.** With matched `NewtonRaphson`,
-    `predictor = :secant`, `initial_step_factor = 0.1`, and default tolerances,
-    `KantorovichHomotopy` uses slightly fewer residual calls than `HomotopySweep` on the
-    monotone quadratic (62 vs 69) and the coupled cubic (779 vs 828 from both starts), and
-    nearly the same count on the hard ramp (110 vs 108). Neither natural-parameter method
-    can round a fold: `ArcLengthContinuation` follows the actual solution curve through
-    both folds in the augmented ``(u, \lambda)`` space and is the branch-faithful choice,
-    at the cost of solving an ``(n+1)``-dimensional corrector per step (and, for the
-    `:tangent` predictor, one augmented Jacobian per step, which buys a higher-order
-    prediction that is accurate from the very first step).
- 4. **The homotopy cost is start-insensitive.** Comparing the good-start and bad-start
-    cubic rows, the direct methods' cost grows several-fold with a bad guess while the
-    homotopy solvers' cost barely moves, since their entry point is the easy
-    ``\lambda = 0`` system.
+Compare the computed results for the monotone quadratic, the S-curve and both cubic starting points. Direct methods solve the target problem, while homotopy methods traverse a parameter path. Natural-parameter continuation is limited at a fold, whereas arclength continuation solves an augmented corrector system to follow the branch. The tangent predictor also uses an augmented Jacobian.
 
 ```julia, echo = false
 using SciMLBenchmarks
