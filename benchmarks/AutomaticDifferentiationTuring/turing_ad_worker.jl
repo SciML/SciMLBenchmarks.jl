@@ -131,7 +131,12 @@ function benchmark_backends(model, model_name, backend_names)
             result = run_ad(
                 model,
                 ADTYPES[backend_name];
-                rng = Xoshiro(468),
+                # Threaded tilde statements can draw from the same context in parallel.
+                rng = if DynamicPPL.requires_threadsafe(model)
+                    Random.seed!(Random.default_rng(), 468)
+                else
+                    Xoshiro(468)
+                end,
                 test = WithBackend(ref),
                 benchmark = true,
                 rtol = rtol,
