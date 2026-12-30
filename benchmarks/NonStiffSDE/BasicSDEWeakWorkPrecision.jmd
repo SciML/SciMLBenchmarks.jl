@@ -11,7 +11,7 @@ In this notebook we will run some benchmarks for the weak error on some simple s
 E_W = \mathbb{E}[Y_\delta(t)] - \mathbb{E}[Y(t)]
 ```
 
-and is thus a measure of how close the mean of the numerical solution is to the mean of the true solution. Other moments can be measured as well, but the mean is a good stand-in for other properties. Note that convergence of the mean is calculated on a sample. Thus there are actually two sources of error. We have not only the error between the numerical and actual results, but we also have the error of the mean to the true mean due to only taking a finite sample. Using the normal confidence interval of the mean due to the Central Limit Theorem, the error due to finite sampling is
+and is thus a measure of how close the mean of the numerical solution is to the mean of the true solution. Other moments can be measured as well, but the mean is a good stand-in for other properties. Note that convergence of the mean is calculated on a sample. Thus there are actually two sources of error. We have not only the error between the numerical and actual results, but we also have the error of the mean to the true mean due to only taking a finite sample. The standard error of the sample mean is
 
 ```math
 E_S = \sqrt{V[Y(t)]/N}
@@ -55,7 +55,7 @@ function plot_weak_views(report, se_line)
         finite_times = [t for wp in wp_set.wps for t in wp.times if isfinite(t) && t > 0]
         if !isempty(finite_times) && isfinite(se_line) && se_line > 0
             plot!(p, [se_line; se_line], [minimum(finite_times), maximum(finite_times)];
-                color = :red, linestyle = :dash, label = "Sample Error: 1000", lw = 3)
+                color = :red, linestyle = :dash, label = "95% sampling half-width (N = $N)", lw = 3)
         end
         display(p)
     end
@@ -214,7 +214,7 @@ Base.Text(report_summary_markdown(report_wave))
 
 ## Summary
 
-The lines below use each work-precision set and its own dashed sample-error line. A method reaches that line when at least one measured weak error is at or below it; reaching methods are ordered by their cheapest qualifying elapsed time. The dashed "Sample Error: 1000" line comes from `DiffEqDevTools.get_sample_errors`, which currently divides by $\sqrt{N}$ twice, so it is a factor of about $\sqrt{1000}$ below $E_S = \sqrt{V/N}$ (a fix is proposed in https://github.com/SciML/OrdinaryDiffEq.jl/pull/4612); treat comparisons against that line as provisional.
+The lines below use each work-precision set and its own dashed sample-error line. A method reaches that line when at least one measured weak error is at or below it; reaching methods are ordered by their cheapest qualifying elapsed time. The dashed line estimates the normal-approximation 95% sampling half-width for $N = 1000$. `DiffEqDevTools.get_sample_errors` computes it as $1.96$ times the standard deviation of replicate sample means from SRIW1. The half-width reflects sampling variability and scales as $1/\sqrt{N}$.
 
 ```julia
 println("Weak work-precision results computed from the curves above:")
