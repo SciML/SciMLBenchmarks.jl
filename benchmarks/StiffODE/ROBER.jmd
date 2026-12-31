@@ -19,10 +19,11 @@ end k₁ k₂ k₃
 prob = ODEProblem{true, SciMLBase.FullSpecialize}(rober,[1.0,0.0,0.0],(0.0,1e5),(0.04,3e7,1e4))
 probstatic = ODEProblem{false}(rober,SA[1.0,0.0,0.0],(0.0,1e5),(0.04,3e7,1e4))
 
-sol = solve(prob,CVODE_BDF(),abstol=1/10^14,reltol=1/10^14)
-sol2 = solve(probstatic,Rodas5P(),abstol=1/10^14,reltol=1/10^14)
-probs = [prob,probstatic]
-test_sol = [sol,sol2];
+sol = solve(probstatic, Rodas5P(); abstol = 1e-14, reltol = 1e-14)
+@assert SciMLBase.successful_retcode(sol) "ROBER reference solve failed: $(sol.retcode)"
+@assert last(sol.t) == last(probstatic.tspan) "ROBER reference solve did not reach the endpoint"
+@assert all(u -> all(isfinite, u), sol.u) "ROBER reference solution contains nonfinite values"
+test_sol = [sol, sol];
 
 abstols = 1.0 ./ 10.0 .^ (4:11)
 reltols = 1.0 ./ 10.0 .^ (1:8);
