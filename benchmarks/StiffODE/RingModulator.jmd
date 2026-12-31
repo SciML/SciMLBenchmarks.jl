@@ -71,8 +71,10 @@ tspan = (0.0, 1e-3)
 prob = ODEProblem{true, SciMLBase.FullSpecialize}(ringmod!, u0, tspan)
 
 # Generate reference solution using tight tolerances
-# This is a very oscillatory problem (10kHz forcing) requiring many steps
-sol = solve(prob, CVODE_BDF(), abstol=1/10^14, reltol=1/10^14, maxiters=Int(1e7))
+sol = solve(prob, Rodas5P(); abstol = 1e-14, reltol = 1e-14, maxiters = Int(1e7))
+@assert SciMLBase.successful_retcode(sol) "Ring Modulator reference solve failed: $(sol.retcode)"
+@assert last(sol.t) == last(prob.tspan) "Ring Modulator reference solve did not reach the endpoint"
+@assert all(u -> all(isfinite, u), sol.u) "Ring Modulator reference solution contains nonfinite values"
 test_sol = TestSolution(sol)
 
 abstols = 1.0 ./ 10.0 .^ (4:8)
