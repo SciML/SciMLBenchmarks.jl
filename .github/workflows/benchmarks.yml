@@ -10,11 +10,14 @@ on:
       - '.github/scripts/detect-changed-benchmarks.sh'
       - '.github/scripts/detect-persistent-depot.sh'
       - '.github/scripts/github_known_hosts'
+      - '.github/scripts/publish-merged-results.sh'
       - '.github/scripts/publish_benchmark_output.sh'
       - '.github/scripts/read-benchmark-config.sh'
+      - '.github/scripts/split-merged-results.sh'
       - '.github/scripts/test-build-benchmark.sh'
       - '.github/scripts/test-detect-changed-benchmarks.sh'
       - '.github/scripts/test-publish-benchmark-output.sh'
+      - '.github/scripts/test-split-merged-results.sh'
       - '.github/workflows/benchmarks.yml'
   pull_request:
     types: [opened, synchronize, reopened, closed]
@@ -47,9 +50,14 @@ jobs:
     runs-on: ubuntu-latest
     # Skip change detection if a manual target is provided
     if: ${{ github.event.action != 'closed' && (github.event.inputs.benchmark_target == '' || github.event.inputs.benchmark_target == null) }}
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     outputs:
-      matrix: ${{ steps.detect.outputs.matrix }}
-      has_changes: ${{ steps.detect.outputs.has_changes }}
+      matrix: ${{ steps.split.outputs.matrix || steps.detect.outputs.matrix }}
+      has_changes: ${{ steps.split.outputs.has_changes || steps.detect.outputs.has_changes }}
+      reuse: ${{ steps.split.outputs.reuse }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -60,11 +68,39 @@ jobs:
         run: bash .github/scripts/test-build-benchmark.sh
       - name: Test publishing benchmark output
         run: bash .github/scripts/test-publish-benchmark-output.sh
+      - name: Test reusing merged results
+        run: bash .github/scripts/test-split-merged-results.sh
       - name: Detect changed benchmarks
         id: detect
         run: .github/scripts/detect-changed-benchmarks.sh
         env:
           PUSH_BASE_SHA: ${{ github.event.before }}
+      - name: Reuse the merged pull request's results
+        id: split
+        if: ${{ github.event_name == 'push' && steps.detect.outputs.has_changes == 'true' }}
+        run: .github/scripts/split-merged-results.sh
+        env:
+          MATRIX: ${{ steps.detect.outputs.matrix }}
+          GH_TOKEN: ${{ github.token }}
+
+  # The pull request already ran these targets on the same pool from identical
+  # files, so master publishes those results instead of running them again.
+  publish-merged:
+    name: Publish Merged Results
+    needs: detect-changes
+    if: ${{ github.ref == 'refs/heads/master' && needs.detect-changes.outputs.reuse != '' && needs.detect-changes.outputs.reuse != '[]' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Publish to SciMLBenchmarksOutput
+        run: .github/scripts/publish-merged-results.sh
+        env:
+          REUSE: ${{ needs.detect-changes.outputs.reuse }}
+          GH_TOKEN: ${{ github.token }}
+          DEPLOY_KEY: ${{ secrets.SCIML_BENCHMARKS_DEPLOY_KEY }}
 
   # When manually triggered with a specific target
   manual-matrix:
