@@ -72,9 +72,85 @@ end
     @test body == ["## Setup", "#hashtag"]
 end
 
+function benchmark_assignment(path, variable)
+    prefix = string(variable, " = ")
+    line = only(line for line in eachline(path) if startswith(strip(line), prefix))
+    return Meta.parse(strip(split(line, "="; limit = 2)[2]))
+end
+
+function workflow_job(workflow, name)
+    return match(Regex("(?ms)^  $(name):\\n(?<body>.*?)(?=^  [a-zA-Z][a-zA-Z0-9_-]*:\\n|\\z)"), workflow)
+end
+
+@testset "AdaptiveSDE plot labels" begin
+    benchmark = joinpath(
+        dirname(@__DIR__), "benchmarks", "AdaptiveSDE", "AdaptiveEfficiencyTests.jmd"
+    )
+    assignment = only(
+        line for line in eachline(benchmark) if startswith(strip(line), "leg=") ||
+            startswith(strip(line), "leg =")
+    )
+    labels = Core.eval(@__MODULE__, Meta.parse(split(assignment, "="; limit = 2)[2]))
+    @test size(labels) == (1, 3)
+    @test vec(labels) == ["RSwM1", "RSwM2", "RSwM3"]
+end
+
+@testset "DiffEqGPU singleton parameter grids" begin
+    benchmarks_dir = joinpath(dirname(@__DIR__), "benchmarks", "DiffEqGPU")
+
+    crn_path = joinpath(benchmarks_dir, "crn_sde.jmd")
+    for variable in ("S_grid", "D_grid")
+        crn_expression = benchmark_assignment(crn_path, variable)
+        crn_grid = Core.eval(@__MODULE__, :((N, T) -> $crn_expression))
+        @test Base.invokelatest(crn_grid, 1, Float32) == Float32[0.1]
+        @test Base.invokelatest(crn_grid, 2, Float32) == Float32[0.1, 100]
+    end
+
+    lorenz_path = joinpath(benchmarks_dir, "lorenz_ensemble.jmd")
+    lorenz_expression = benchmark_assignment(lorenz_path, "plist")
+    lorenz_grid = Core.eval(@__MODULE__, :((n, T) -> $lorenz_expression))
+    @test collect(Base.invokelatest(lorenz_grid, 1, Float32)) == Float32[0]
+    @test collect(Base.invokelatest(lorenz_grid, 4, Float32)) == Float32[0, 7, 14, 21]
+end
+
+@testset "IntervalNonlinearProblem accuracy_digits NaN guard" begin
+    source = read(
+        joinpath(
+            dirname(@__DIR__), "benchmarks", "IntervalNonlinearProblem", "suite.jmd"
+        ),
+        String,
+    )
+    definition = match(
+        r"(?ms)^accuracy_digits\(err\) = .*?(?=\n\n|\nfunction )",
+        source,
+    )
+    @test !isnothing(definition)
+    # Eval into a fresh module so the short-form definition does not collide with
+    # any existing binding in the test module.
+    scratch = Module()
+    Core.eval(scratch, Meta.parse(definition.match))
+    accuracy_digits = scratch.accuracy_digits
+    # A non-throwing NaN residual must not poison the combined score / sort.
+    @test accuracy_digits(NaN) == 0.0
+    @test accuracy_digits(Inf) == 0.0
+    @test accuracy_digits(eps()) == 1.0
+    @test accuracy_digits(1.0) == 0.0
+    @test 0.0 < accuracy_digits(1.0e-8) < 1.0
+end
+
 @testset "subprocess" begin
     process = SciMLBenchmarks.@subprocess exit()
     @test success(process)
+end
+
+@testset "benchmark publication" begin
+    workflow = read(joinpath(dirname(@__DIR__), ".github", "workflows", "benchmarks.yml"), String)
+    benchmark_job = workflow_job(workflow, "benchmark")
+    @test !isnothing(benchmark_job)
+    if !isnothing(benchmark_job)
+        @test occursin("- name: Publish to SciMLBenchmarksOutput", benchmark_job[:body])
+        @test occursin("if: success() && github.ref == 'refs/heads/master'", benchmark_job[:body])
+    end
 end
 
 @testset "persistent depot detection" begin
@@ -142,6 +218,63 @@ end
         process = run(pipeline(ignorestatus(cmd); stderr = output))
         @test process.exitcode == 128
         @test "Relative PATH sshd was invoked." in split(String(take!(output)), '\n')
+    end
+end
+
+@testset "root test workflow" begin
+    workflow = read(joinpath(dirname(@__DIR__), ".github", "workflows", "test.yml"), String)
+    test_job = match(r"(?ms)^  test:\n(?<body>.*?)(?=^  [a-zA-Z][a-zA-Z0-9_-]*:\n|\z)", workflow)
+    @test occursin("      - 'test/**'", workflow)
+    for event in ("push", "pull_request")
+        section = match(Regex("(?ms)^  " * event * ":\n(.*?)(?=^  [a-z_]+:\n|^concurrency:)"), workflow)
+        @test !isnothing(section) && occursin("      - 'benchmarks/Testing/**'", section[1])
+    end
+    @test occursin("      - '.github/workflows/test.yml'", workflow)
+    @test !isnothing(test_job)
+    if !isnothing(test_job)
+        @test occursin("runs-on: ubuntu-latest", test_job[:body])
+        @test !occursin("self-hosted", test_job[:body])
+    end
+end
+
+@testset "superseded pull request cancellation" begin
+    workflow = read(joinpath(dirname(@__DIR__), ".github", "workflows", "benchmarks.yml"), String)
+    @test occursin("types: [opened, synchronize, reopened, closed]", workflow)
+    @test occursin("format('pr-{0}', github.event.pull_request.number)", workflow)
+    @test occursin("github.event_name == 'pull_request' || github.ref != 'refs/heads/master'", workflow)
+    @test occursin("github.event.action != 'closed'", workflow)
+    pull_request_trigger = match(
+        r"(?ms)^  pull_request:\n(?<body>.*?)^  workflow_dispatch:", workflow
+    )
+    @test !isnothing(pull_request_trigger)
+    if !isnothing(pull_request_trigger)
+        @test !occursin("paths:", pull_request_trigger[:body])
+    end
+
+    benchmark_job = workflow_job(workflow, "benchmark")
+    @test !isnothing(benchmark_job)
+    if !isnothing(benchmark_job)
+        @test occursin(
+            "format('pr-{0}', github.event.pull_request.number) || github.ref",
+            benchmark_job[:body],
+        )
+        @test occursin("\${{ matrix.target }}", benchmark_job[:body])
+        @test occursin("cancel-in-progress: true", benchmark_job[:body])
+    end
+
+    cancellation_path = joinpath(
+        dirname(@__DIR__), ".github", "workflows", "cancel-superseded-benchmarks.yml"
+    )
+    @test isfile(cancellation_path)
+    if isfile(cancellation_path)
+        cancellation = read(cancellation_path, String)
+        @test occursin("workflow_run:", cancellation)
+        @test occursin("workflows: [Benchmarks]", cancellation)
+        @test occursin("types: [requested]", cancellation)
+        @test occursin("actions: write", cancellation)
+        @test occursin("run.run_number >= source.run_number", cancellation)
+        @test occursin("run.pull_requests", cancellation)
+        @test occursin("/force-cancel", cancellation)
     end
 end
 
